@@ -257,9 +257,9 @@ export class MatchStore {
 
     switch (intent.type) {
       case 'MatchStarted': {
-        const redBottom = intent.redBottom ?? cur.redBottom;
+        const redBottom = intent.redBottom !== undefined ? intent.redBottom : cur.redBottom;
         const myColor: 'w' | 'b' = redBottom ? 'w' : 'b';
-        const sideConfirmed = intent.redBottom !== undefined ? true : cur.sideConfirmed;
+        const sideConfirmed = true;
         const isSpectator = intent.isSpectator ?? false;
         return {
           ...cur,

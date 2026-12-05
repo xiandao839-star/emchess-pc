@@ -52,6 +52,13 @@ body {
   gap: 10px;
 }
 
+.brand-clickable {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: default;
+}
+
 .brand-badge {
   width: 28px;
   height: 28px;
@@ -122,8 +129,10 @@ body {
   flex-direction: column;
   border-right: 1px solid var(--border);
   min-width: 0;
+  min-height: 0;
 }
 
+input[type='number'],
 select {
   background: var(--bg);
   color: var(--text);
@@ -132,8 +141,10 @@ select {
   padding: 5px 8px;
   font-size: 12px;
   outline: none;
+  width: 100%;
 }
 
+input[type='number']:focus,
 select:focus {
   border-color: var(--accent);
 }
@@ -153,6 +164,11 @@ select:focus {
 .icon-btn {
   padding: 3px 8px;
   font-size: 12px;
+}
+
+.btn-xs {
+  padding: 3px 8px;
+  font-size: 11px;
 }
 
 .btn:hover,
@@ -182,6 +198,67 @@ select:focus {
   width: 100%;
   height: 100%;
   display: inline-flex;
+}
+
+/* Hidden diagnostics drawer */
+.debug-drawer {
+  height: 220px;
+  display: flex;
+  flex-direction: column;
+  background: #0b1018;
+  border-top: 1px solid var(--border);
+}
+
+.debug-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+}
+
+.debug-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: #fbbf24;
+}
+
+.debug-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dbg-chip {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 10.5px;
+  padding: 2px 6px;
+  border-radius: 5px;
+  background: var(--panel-alt);
+  color: #cbd5e1;
+  border: 1px solid var(--border);
+}
+
+.debug-actions {
+  display: flex;
+  gap: 5px;
+}
+
+.debug-log {
+  flex: 1;
+  margin: 0;
+  padding: 6px 10px;
+  overflow-y: auto;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  color: #cbd5e1;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
 }
 
 .assistant-pane {
@@ -267,7 +344,7 @@ select:focus {
 
 .xiangqi-board svg {
   width: 100%;
-  max-width: 345px;
+  max-width: 340px;
   height: auto;
   border-radius: 6px;
   user-select: none;
@@ -283,13 +360,20 @@ select:focus {
   flex: 1;
 }
 
-.control-grid {
+.control-grid,
+.resource-grid {
   display: grid;
   grid-template-columns: 1.35fr 1fr;
   gap: 8px;
 }
 
-.control-grid label {
+.resource-grid {
+  grid-template-columns: 1fr 1fr;
+  margin-top: 8px;
+}
+
+.control-grid label,
+.resource-grid label {
   display: flex;
   flex-direction: column;
   gap: 4px;
@@ -319,6 +403,7 @@ select:focus {
   padding: 3px 8px;
   font-size: 11px;
   min-width: 96px;
+  width: auto;
 }
 
 .lock-badge {

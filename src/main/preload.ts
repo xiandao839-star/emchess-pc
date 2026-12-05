@@ -15,6 +15,8 @@ export interface RendererSettingsPayload {
   cloudBookEnabled: boolean;
   ponderEnabled: boolean;
   autoAnalyzeOnTurn: boolean;
+  threads: number;
+  hashMb: number;
 }
 
 contextBridge.exposeInMainWorld('emchess', {
@@ -26,6 +28,10 @@ contextBridge.exposeInMainWorld('emchess', {
   toggleSide: (redBottom: boolean) => ipcRenderer.invoke('board:toggle-side', redBottom),
   updateSettings: (partial: Partial<RendererSettingsPayload>) =>
     ipcRenderer.invoke('settings:update', partial),
+
+  // Hidden diagnostics channel (inactive until unlocked via secret shortcut or triple-click)
+  setDebugMode: (enabled: boolean) => ipcRenderer.invoke('debug:set-mode', enabled),
+  openInspector: () => ipcRenderer.invoke('debug:open-inspector'),
 
   onStateUpdate: (cb: (payload: unknown) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
@@ -41,5 +47,15 @@ contextBridge.exposeInMainWorld('emchess', {
     const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
     ipcRenderer.on('engine:decision', handler);
     return () => ipcRenderer.removeListener('engine:decision', handler);
+  },
+  onDebugFrame: (cb: (payload: unknown) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
+    ipcRenderer.on('debug:frame', handler);
+    return () => ipcRenderer.removeListener('debug:frame', handler);
+  },
+  onDebugStatus: (cb: (payload: unknown) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
+    ipcRenderer.on('debug:status', handler);
+    return () => ipcRenderer.removeListener('debug:status', handler);
   },
 });

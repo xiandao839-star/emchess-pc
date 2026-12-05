@@ -10,8 +10,10 @@
   <div class="app-shell">
     <header class="topbar">
       <div class="brand">
-        <span class="brand-badge">EM</span>
-        <div class="brand-title">EM Chess PC</div>
+        <div id="brand-trigger" class="brand-clickable">
+          <span class="brand-badge">EM</span>
+          <div class="brand-title">EM Chess PC</div>
+        </div>
         <div class="nav-actions">
           <button id="btn-wv-back" class="icon-btn" title="Quay lại">◀</button>
           <button id="btn-wv-reload" class="icon-btn" title="Tải lại">↻</button>
@@ -29,6 +31,26 @@
     <main class="workspace">
       <section class="webview-pane">
         <div id="webview-host" class="webview-host"></div>
+
+        <!-- Hidden diagnostics drawer (toggled via Ctrl+Shift+D or triple-clicking logo) -->
+        <div id="debug-drawer" class="debug-drawer hidden">
+          <div class="debug-header">
+            <div class="debug-title">Bảng Chẩn đoán Ẩn</div>
+            <div class="debug-meta">
+              <span id="dbg-room" class="dbg-chip">Room: --</span>
+              <span id="dbg-side" class="dbg-chip">Phe: --</span>
+              <span id="dbg-turn" class="dbg-chip">Lượt: --</span>
+              <span id="dbg-user" class="dbg-chip">TK: --</span>
+              <span id="dbg-tpl" class="dbg-chip">Gói đi: Mặc định</span>
+            </div>
+            <div class="debug-actions">
+              <button id="btn-dbg-inspect" class="btn btn-xs">Kiểm tra Web</button>
+              <button id="btn-dbg-clear" class="btn btn-xs">Xóa</button>
+              <button id="btn-dbg-close" class="btn btn-xs">Đóng</button>
+            </div>
+          </div>
+          <pre id="dbg-log" class="debug-log"></pre>
+        </div>
       </section>
 
       <aside class="assistant-pane">
@@ -76,6 +98,23 @@
                 <option value="balanced" selected>Cân bằng</option>
                 <option value="strong">Mạnh</option>
                 <option value="pc_deep">Chuyên sâu</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="resource-grid">
+            <label>
+              Luồng (CPU)
+              <input id="num-threads" type="number" min="1" max="32" value="2" />
+            </label>
+            <label>
+              Bộ nhớ (MB)
+              <select id="sel-hash">
+                <option value="64">64 MB</option>
+                <option value="128" selected>128 MB</option>
+                <option value="256">256 MB</option>
+                <option value="512">512 MB</option>
+                <option value="1024">1024 MB</option>
               </select>
             </label>
           </div>

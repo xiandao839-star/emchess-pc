@@ -1,5 +1,5 @@
 /**
- * Renderer UI controller — interactive 9x10 Xiangqi board and clean game panel.
+ * Renderer UI controller — interactive 9x10 Xiangqi board, settings, and hidden diagnostics drawer.
  */
 
 interface EmChessApi {
@@ -10,9 +10,13 @@ interface EmChessApi {
   newGame: () => Promise<{ ok: boolean }>;
   toggleSide: (redBottom: boolean) => Promise<{ ok: boolean }>;
   updateSettings: (partial: Record<string, unknown>) => Promise<{ ok: boolean }>;
+  setDebugMode: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
+  openInspector: () => Promise<{ ok: boolean }>;
   onStateUpdate: (cb: (data: AppStatePayload) => void) => () => void;
   onPvUpdate: (cb: (data: PvUpdatePayload) => void) => () => void;
-  onDecision: (cb: (data: DecisionPayload) => void) => () => void;
+  onDecision: (cb: (data: DecisionPayload | null) => void) => () => void;
+  onDebugFrame: (cb: (data: DebugFramePayload) => void) => () => void;
+  onDebugStatus: (cb: (data: DebugStatusPayload) => void) => () => void;
 }
 
 interface AppStatePayload {
@@ -29,6 +33,7 @@ interface AppStatePayload {
     ready: boolean;
     busy: boolean;
     thinking: boolean;
+    maxCpu?: number;
   };
   settings: {
     strengthProfile: 'natural' | 'master' | 'max';
@@ -41,6 +46,8 @@ interface AppStatePayload {
     cloudBookEnabled: boolean;
     ponderEnabled: boolean;
     autoAnalyzeOnTurn: boolean;
+    threads: number;
+    hashMb: number;
   };
   lastDecision: DecisionPayload | null;
 }
@@ -58,6 +65,28 @@ interface DecisionPayload {
   scoreText: string;
   depth: number;
   pvMoves: string[];
+}
+
+interface DebugFramePayload {
+  timestamp: number;
+  direction: 'IN' | 'OUT';
+  isBinary: boolean;
+  size: number;
+  preview: string;
+  decoded: string;
+}
+
+interface DebugStatusPayload {
+  roomId: string;
+  tableId: string;
+  myUserId: string;
+  myUsername: string;
+  mySide: string;
+  turn: string;
+  phase: string;
+  transportMode: string;
+  hasRoomHeader: boolean;
+  hasMoveTemplate: boolean;
 }
 
 interface Window {
@@ -88,6 +117,8 @@ let redBottom = true;
 let selectedSquare: string | null = null;
 let bestMoveArrow: string | null = null;
 let ponderMoveArrow: string | null = null;
+let debugOpen = false;
+const debugLines: string[] = [];
 
 type WebviewEl = HTMLElement & {
   src: string;
@@ -284,6 +315,30 @@ function formatPhaseLabel(phase: string, isSpectator: boolean, thinking: boolean
   }
 }
 
+function clearDecisionHud(): void {
+  bestMoveArrow = null;
+  ponderMoveArrow = null;
+  $('hud-best-move').textContent = '--';
+  $('hud-eval').textContent = '--';
+  $('hud-depth').textContent = '0';
+  $('hud-pv-line').textContent = '--';
+}
+
+function applyDecision(decision: DecisionPayload | null): void {
+  if (!decision) {
+    clearDecisionHud();
+    renderBoard();
+    return;
+  }
+  bestMoveArrow = decision.bestMove || null;
+  ponderMoveArrow = decision.ponderMove || null;
+  $('hud-best-move').textContent = decision.bestMove || '--';
+  $('hud-eval').textContent = decision.scoreText || '--';
+  $('hud-depth').textContent = String(decision.depth || 0);
+  $('hud-pv-line').textContent = (decision.pvMoves || []).slice(0, 6).join(' ') || '--';
+  renderBoard();
+}
+
 function applyState(state: AppStatePayload): void {
   currentFen = state.match.currentFen;
   redBottom = state.match.redBottom;
@@ -316,9 +371,17 @@ function applyState(state: AppStatePayload): void {
 
   $('btn-flip-side').textContent = state.match.redBottom ? 'Cầm: Đỏ' : 'Cầm: Đen';
 
-  // Sync settings controls
   ($('sel-strength') as HTMLSelectElement).value = state.settings.strengthProfile;
   ($('sel-mode') as HTMLSelectElement).value = state.settings.searchModeKey;
+
+  const numThreads = $('num-threads') as HTMLInputElement;
+  if (state.system.maxCpu) {
+    numThreads.max = String(state.system.maxCpu);
+  }
+  if (document.activeElement !== numThreads) {
+    numThreads.value = String(state.settings.threads);
+  }
+  ($('sel-hash') as HTMLSelectElement).value = String(state.settings.hashMb);
 
   const chkAutoMove = $('chk-automove') as HTMLInputElement;
   const chkAutoChat = $('chk-autochat') as HTMLInputElement;
@@ -341,18 +404,37 @@ function applyState(state: AppStatePayload): void {
 
   if (state.lastDecision) {
     applyDecision(state.lastDecision);
+  } else {
+    clearDecisionHud();
+    renderBoard();
   }
-  renderBoard();
 }
 
-function applyDecision(decision: DecisionPayload): void {
-  bestMoveArrow = decision.bestMove || null;
-  ponderMoveArrow = decision.ponderMove || null;
-  $('hud-best-move').textContent = decision.bestMove || '--';
-  $('hud-eval').textContent = decision.scoreText || '--';
-  $('hud-depth').textContent = String(decision.depth || 0);
-  $('hud-pv-line').textContent = (decision.pvMoves || []).slice(0, 6).join(' ') || '--';
-  renderBoard();
+function setDebugDrawerVisible(visible: boolean): void {
+  debugOpen = visible;
+  $('debug-drawer').classList.toggle('hidden', !visible);
+  void window.emchess.setDebugMode(visible);
+}
+
+function appendDebugFrame(frame: DebugFramePayload): void {
+  if (!debugOpen) return;
+  const t = new Date(frame.timestamp).toLocaleTimeString();
+  const kind = frame.isBinary ? 'BIN' : 'TXT';
+  const line = `[${t}] ${frame.direction} ${kind}(${frame.size}B) ${frame.decoded} | ${frame.preview}`;
+  debugLines.push(line);
+  if (debugLines.length > 200) debugLines.shift();
+  const pre = $('dbg-log');
+  pre.textContent = debugLines.join('\n');
+  pre.scrollTop = pre.scrollHeight;
+}
+
+function applyDebugStatus(st: DebugStatusPayload): void {
+  $('dbg-room').textContent = `Room: ${st.roomId}${st.hasRoomHeader ? ' (HDR)' : ''}`;
+  $('dbg-side').textContent = `Phe: ${st.mySide}`;
+  $('dbg-turn').textContent = `Lượt: ${st.turn} (${st.phase})`;
+  const userTxt = st.myUsername !== '--' ? st.myUsername : st.myUserId;
+  $('dbg-user').textContent = `TK: ${userTxt}`;
+  $('dbg-tpl').textContent = `Gói đi: ${st.hasMoveTemplate ? 'Mẫu sống' : 'Trực tiếp'}`;
 }
 
 function setupWebView(preloadUrl: string): void {
@@ -376,12 +458,38 @@ function wireUiEvents(): void {
     webviewEl?.loadURL(HOME_URL);
   });
 
+  // Triple-click logo trigger for Hidden Debug Drawer
+  let clickCount = 0;
+  let clickTimer: ReturnType<typeof setTimeout> | null = null;
+  $('brand-trigger').addEventListener('click', () => {
+    clickCount++;
+    if (clickTimer) clearTimeout(clickTimer);
+    if (clickCount >= 3) {
+      clickCount = 0;
+      setDebugDrawerVisible(!debugOpen);
+      return;
+    }
+    clickTimer = setTimeout(() => {
+      clickCount = 0;
+    }, 650);
+  });
+
+  $('btn-dbg-inspect').addEventListener('click', () => {
+    void window.emchess.openInspector();
+  });
+  $('btn-dbg-clear').addEventListener('click', () => {
+    debugLines.length = 0;
+    $('dbg-log').textContent = '';
+  });
+  $('btn-dbg-close').addEventListener('click', () => {
+    setDebugDrawerVisible(false);
+  });
+
   $('btn-analyze').addEventListener('click', () => {
     void window.emchess.analyzeNow();
   });
   $('btn-new-game').addEventListener('click', () => {
-    bestMoveArrow = null;
-    ponderMoveArrow = null;
+    clearDecisionHud();
     void window.emchess.newGame();
   });
   $('btn-flip-side').addEventListener('click', () => {
@@ -389,9 +497,13 @@ function wireUiEvents(): void {
   });
 
   const pushSettings = () => {
+    const threadsVal = Math.max(1, parseInt(($('num-threads') as HTMLInputElement).value, 10) || 2);
+    const hashVal = Math.max(64, parseInt(($('sel-hash') as HTMLSelectElement).value, 10) || 128);
     void window.emchess.updateSettings({
       strengthProfile: ($('sel-strength') as HTMLSelectElement).value,
       searchModeKey: ($('sel-mode') as HTMLSelectElement).value,
+      threads: threadsVal,
+      hashMb: hashVal,
       autoMoveEnabled: ($('chk-automove') as HTMLInputElement).checked,
       autoChatEnabled: ($('chk-autochat') as HTMLInputElement).checked,
       chatIntensity: ($('sel-chat-level') as HTMLSelectElement).value,
@@ -406,6 +518,8 @@ function wireUiEvents(): void {
   [
     'sel-strength',
     'sel-mode',
+    'num-threads',
+    'sel-hash',
     'chk-automove',
     'chk-autochat',
     'sel-chat-level',
@@ -418,22 +532,35 @@ function wireUiEvents(): void {
     $(id).addEventListener('change', pushSettings);
   });
 
-  // Block inspect / view-source shortcuts inside renderer
+  // Secret Ctrl+Shift+D toggles Hidden Debug Drawer; block unauthorized inspect shortcuts otherwise
   window.addEventListener(
     'keydown',
     (e: KeyboardEvent) => {
       const k = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'd') {
+        e.preventDefault();
+        setDebugDrawerVisible(!debugOpen);
+        return;
+      }
       if (
-        k === 'f12' ||
-        (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) ||
-        (e.ctrlKey && k === 'u')
+        !debugOpen &&
+        (k === 'f12' ||
+          ((e.ctrlKey || e.metaKey) && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) ||
+          ((e.ctrlKey || e.metaKey) && k === 'u'))
       ) {
         e.preventDefault();
       }
     },
     true
   );
-  window.addEventListener('contextmenu', (e: MouseEvent) => e.preventDefault(), true);
+
+  window.addEventListener(
+    'contextmenu',
+    (e: MouseEvent) => {
+      if (!debugOpen) e.preventDefault();
+    },
+    true
+  );
 }
 
 async function bootstrap(): Promise<void> {
@@ -455,6 +582,8 @@ async function bootstrap(): Promise<void> {
     renderBoard();
   });
   window.emchess.onDecision((dec) => applyDecision(dec));
+  window.emchess.onDebugFrame((frame) => appendDebugFrame(frame));
+  window.emchess.onDebugStatus((st) => applyDebugStatus(st));
 }
 
 void bootstrap();

@@ -1,13 +1,14 @@
 /**
  * EM Chess PC — Electron Main Process (Stealth Pro Edition)
  *
- * - 100% Native WebSocket transport via WebView preload hook (NO VPN, NO DOM clicks).
- * - Automatic side & spectator detection, Auto-Move & Auto-Chat via ws.send().
- * - Anti-AI Humanized Strength ('natural' / 'master' / 'max') + Gaussian/Log-normal timing.
- * - Production lockdown: no menu bar, no DevTools, no console output, neutral resource names.
+ * - 100% Native WebSocket transport via WebView preload hook (NO VPN, NO DOM move clicks).
+ * - Automatic side & spectator detection, clean new-game board/HUD reset, direct Move 1 WS injection.
+ * - Persistent user settings (CPU Threads, Memory MB, strength profile, toggles).
+ * - Network-level Electron Ad Blocker on WebView session + preload CSS/popup cleaner.
+ * - Production lockdown + Hidden Debug Mode (Ctrl+Shift+D / triple-click logo) with live IN/OUT inspector.
  */
 
-import { app, BrowserWindow, ipcMain, Menu, WebContents } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, session, WebContents } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
@@ -37,7 +38,11 @@ import {
   isLegalMoveStrict,
   isSideInCheck,
 } from '../core/xiangqiRules';
-import { SocketIoWebViewBridge, WebViewFrameMessage } from '../protocol/socketIoBridge';
+import {
+  DebugFrameRecord,
+  SocketIoWebViewBridge,
+  WebViewFrameMessage,
+} from '../protocol/socketIoBridge';
 import { GameResultKind } from '../protocol/zigaProtocol';
 
 const IS_PROD = app.isPackaged || process.env.EMCHESS_PROD === '1';
@@ -51,8 +56,41 @@ if (IS_PROD) {
   console.error = noop;
 }
 
+const AD_BLOCK_HOST_PATTERNS: readonly string[] = [
+  'googlesyndication.com',
+  'doubleclick.net',
+  'googleadservices.com',
+  'adservice.google.com',
+  'adservice.google.com.vn',
+  'adtrafficquality.google',
+  'pagead2.googlesyndication.com',
+  'tpc.googlesyndication.com',
+  'adnxs.com',
+  'adsrvr.org',
+  'taboola.com',
+  'outbrain.com',
+  'mgid.com',
+  'popads.net',
+  'propellerads.com',
+  'criteo.com',
+  'criteo.net',
+  'rubiconproject.com',
+  'pubmatic.com',
+  'openx.net',
+  'amazon-adsystem.com',
+  'adroll.com',
+  'scorecardresearch.com',
+  'admicro.vn',
+  'adtima.vn',
+  'eclick.vn',
+  'ants.vn',
+  'novanet.vn',
+  'geniee.jp',
+];
+
 let mainWindow: BrowserWindow | null = null;
 let activeWebviewContents: WebContents | null = null;
+let debugModeEnabled = false;
 
 const store = new MatchStore();
 const book = new OpeningBookManager();
@@ -100,6 +138,90 @@ const settings: AppSettings = {
   enginePath: '',
   nnuePath: '',
 };
+
+function getPrefsFilePath(): string {
+  return path.join(app.getPath('userData'), 'prefs.json');
+}
+
+function loadSavedPreferences(): void {
+  try {
+    const p = getPrefsFilePath();
+    if (!fs.existsSync(p)) return;
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8')) as Record<string, unknown>;
+    if (
+      raw.strengthProfile === 'natural' ||
+      raw.strengthProfile === 'master' ||
+      raw.strengthProfile === 'max'
+    ) {
+      settings.strengthProfile = raw.strengthProfile;
+    }
+    if (typeof raw.searchModeKey === 'string') {
+      settings.searchMode = resolveSearchMode(raw.searchModeKey);
+    }
+    if (typeof raw.autoMoveEnabled === 'boolean') settings.autoMoveEnabled = raw.autoMoveEnabled;
+    if (typeof raw.autoChatEnabled === 'boolean') settings.autoChatEnabled = raw.autoChatEnabled;
+    if (raw.chatIntensity === 'low' || raw.chatIntensity === 'medium' || raw.chatIntensity === 'high') {
+      settings.chatIntensity = raw.chatIntensity;
+    }
+    if (typeof raw.attackStyleEnabled === 'boolean') settings.attackStyleEnabled = raw.attackStyleEnabled;
+    if (typeof raw.openingBookEnabled === 'boolean') settings.openingBookEnabled = raw.openingBookEnabled;
+    if (typeof raw.cloudBookEnabled === 'boolean') settings.cloudBookEnabled = raw.cloudBookEnabled;
+    if (typeof raw.ponderEnabled === 'boolean') settings.ponderEnabled = raw.ponderEnabled;
+    if (typeof raw.autoAnalyzeOnTurn === 'boolean') settings.autoAnalyzeOnTurn = raw.autoAnalyzeOnTurn;
+    if (typeof raw.threads === 'number' && raw.threads >= 1 && raw.threads <= 64) {
+      settings.threads = Math.floor(raw.threads);
+    }
+    if (typeof raw.hashMb === 'number' && raw.hashMb >= 32 && raw.hashMb <= 2048) {
+      settings.hashMb = Math.floor(raw.hashMb);
+    }
+  } catch {
+    // Ignore corrupted preference file
+  }
+}
+
+function savePreferences(): void {
+  try {
+    const payload = {
+      strengthProfile: settings.strengthProfile,
+      searchModeKey: settings.searchMode.key,
+      autoMoveEnabled: settings.autoMoveEnabled,
+      autoChatEnabled: settings.autoChatEnabled,
+      chatIntensity: settings.chatIntensity,
+      attackStyleEnabled: settings.attackStyleEnabled,
+      openingBookEnabled: settings.openingBookEnabled,
+      cloudBookEnabled: settings.cloudBookEnabled,
+      ponderEnabled: settings.ponderEnabled,
+      autoAnalyzeOnTurn: settings.autoAnalyzeOnTurn,
+      threads: settings.threads,
+      hashMb: settings.hashMb,
+    };
+    fs.mkdirSync(path.dirname(getPrefsFilePath()), { recursive: true });
+    fs.writeFileSync(getPrefsFilePath(), JSON.stringify(payload, null, 2), 'utf8');
+  } catch {
+    // Ignore disk write errors
+  }
+}
+
+function installNetworkAdBlocker(): void {
+  const sessions = [session.fromPartition('persist:emchess'), session.defaultSession];
+  for (const sess of sessions) {
+    sess.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*'] }, (details, callback) => {
+      try {
+        const host = new URL(details.url).hostname.toLowerCase();
+        const blocked = AD_BLOCK_HOST_PATTERNS.some(
+          (pat) => host === pat || host.endsWith('.' + pat)
+        );
+        if (blocked) {
+          callback({ cancel: true });
+          return;
+        }
+      } catch {
+        // Ignore malformed URLs
+      }
+      callback({ cancel: false });
+    });
+  }
+}
 
 function resolveResourcePath(...segments: string[]): string {
   const candidates: string[] = [];
@@ -180,6 +302,13 @@ function cancelPendingAutoChat(): void {
   }
 }
 
+function clearLastDecisionUi(): void {
+  lastDecision = null;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('engine:decision', null);
+  }
+}
+
 function sendRawWebSocketPayload(payload: { isBinary: boolean; base64?: string; text?: string }): boolean {
   if (!activeWebviewContents || activeWebviewContents.isDestroyed()) {
     return false;
@@ -227,6 +356,7 @@ function getFullStatePayload() {
       ready: engine?.isReady() ?? false,
       busy: isAnalyzing || isWaitingHumanDelay,
       thinking: isWaitingHumanDelay,
+      maxCpu: Math.max(1, os.cpus().length),
     },
     settings: {
       strengthProfile: settings.strengthProfile,
@@ -239,6 +369,8 @@ function getFullStatePayload() {
       cloudBookEnabled: settings.cloudBookEnabled,
       ponderEnabled: settings.ponderEnabled,
       autoAnalyzeOnTurn: settings.autoAnalyzeOnTurn,
+      threads: settings.threads,
+      hashMb: settings.hashMb,
     },
     lastDecision: lastDecision
       ? {
@@ -252,10 +384,16 @@ function getFullStatePayload() {
   };
 }
 
+function broadcastDebugStatus(): void {
+  if (!debugModeEnabled || !mainWindow || mainWindow.isDestroyed()) return;
+  mainWindow.webContents.send('debug:status', socketBridge.getDebugSnapshot());
+}
+
 function broadcastState(): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('app:state-update', getFullStatePayload());
   }
+  broadcastDebugStatus();
 }
 
 async function initCoreSystem(): Promise<boolean> {
@@ -304,10 +442,8 @@ function evaluateChatTriggersAfterDecision(
   const score = topPv?.score;
   const curCp = score ? (score.isMate ? (score.score > 0 ? 10000 : -10000) : score.score) : null;
 
-  if (curCp !== null) {
-    if (curCp < minEvalCpInMatch) {
-      minEvalCpInMatch = curCp;
-    }
+  if (curCp !== null && curCp < minEvalCpInMatch) {
+    minEvalCpInMatch = curCp;
   }
 
   const nextFen = applyMove(fenBeforeMove, bestMove);
@@ -317,7 +453,7 @@ function evaluateChatTriggersAfterDecision(
   if ((score?.isMate && score.score > 0) || givesCheck) {
     scheduleAutoChat('CHECK_OR_MATE');
   } else if (minEvalCpInMatch <= -120 && curCp !== null && curCp >= 80) {
-    minEvalCpInMatch = 0; // trigger once per comeback
+    minEvalCpInMatch = 0;
     scheduleAutoChat('COMEBACK');
   } else if (prevEvalCpForChat !== null && curCp !== null && curCp - prevEvalCpForChat > 150) {
     scheduleAutoChat('OPP_BLUNDER');
@@ -369,6 +505,12 @@ async function runAnalysis(
       settings
     );
 
+    // Abort stale decision if a new game or board reset occurred during analysis
+    const latest = store.getState();
+    if (latest.version !== versionSnapshot) {
+      return null;
+    }
+
     lastDecision = decision;
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('engine:decision', {
@@ -381,9 +523,8 @@ async function runAnalysis(
     }
 
     const bestMove = decision.analysis.bestMove;
-    const latest = store.getState();
 
-    // Auto-Move via 100% Native WebSocket with Human-like Anti-AI Timing (NEVER 0ms)
+    // Auto-Move via 100% Native WebSocket (works on Move 1 with zero bait move, NEVER 0ms)
     if (
       allowAutoSend &&
       settings.autoMoveEnabled &&
@@ -391,7 +532,6 @@ async function runAnalysis(
       bestMove.length >= 4 &&
       !latest.isSpectator &&
       latest.socketConnected &&
-      latest.version === versionSnapshot &&
       store.canBotSearchOrMove() &&
       isLegalMoveStrict(latest.currentFen, bestMove, turnIsRed)
     ) {
@@ -473,17 +613,21 @@ function lockDownWebContents(wc: WebContents): void {
       key === 'f12' ||
       ((input.control || input.meta) && input.shift && (key === 'i' || key === 'j' || key === 'c')) ||
       ((input.control || input.meta) && key === 'u');
-    if (isDevtoolsCombo) {
+    if (isDevtoolsCombo && !debugModeEnabled) {
       event.preventDefault();
     }
   });
 
   wc.on('devtools-opened', () => {
-    wc.closeDevTools();
+    if (!debugModeEnabled) {
+      wc.closeDevTools();
+    }
   });
 
   wc.on('context-menu', (event) => {
-    event.preventDefault();
+    if (!debugModeEnabled) {
+      event.preventDefault();
+    }
   });
 }
 
@@ -504,7 +648,7 @@ function createWindow(): void {
       nodeIntegration: false,
       sandbox: false,
       webviewTag: true,
-      devTools: !IS_PROD,
+      devTools: true, // Guarded dynamically by lockDownWebContents until Hidden Debug Mode is unlocked
     },
   });
 
@@ -515,7 +659,7 @@ function createWindow(): void {
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = false;
-    webPreferences.devTools = !IS_PROD;
+    webPreferences.devTools = true;
   });
 
   const htmlPath = path.join(__dirname, '..', 'renderer', 'index.html');
@@ -576,6 +720,7 @@ function registerIpcHandlers(): void {
   ipcMain.handle('board:new-game', async () => {
     cancelPendingAutoMove();
     cancelPendingAutoChat();
+    clearLastDecisionUi();
     prevEvalCpForChat = null;
     minEvalCpInMatch = 0;
     autoChat.resetForNewMatch();
@@ -583,7 +728,6 @@ function registerIpcHandlers(): void {
     decisionEngine?.resetForNewGame();
     cloudBook.clearCache();
     await engine?.newGame();
-    lastDecision = null;
     broadcastState();
     if (settings.autoAnalyzeOnTurn && store.canBotSearchOrMove()) {
       void runAnalysis(null, false, true);
@@ -595,6 +739,9 @@ function registerIpcHandlers(): void {
     cancelPendingAutoMove();
     store.dispatch({ type: 'ManualSideToggle', redBottom });
     broadcastState();
+    if (settings.autoAnalyzeOnTurn && store.canBotSearchOrMove()) {
+      void runAnalysis(null, false, true);
+    }
     return { ok: true };
   });
 
@@ -641,8 +788,54 @@ function registerIpcHandlers(): void {
     if (typeof partial.autoAnalyzeOnTurn === 'boolean') {
       settings.autoAnalyzeOnTurn = partial.autoAnalyzeOnTurn;
     }
+
+    let coreOptsChanged = false;
+    if (typeof partial.threads === 'number' && Number.isFinite(partial.threads)) {
+      const clamped = Math.max(1, Math.min(64, Math.floor(partial.threads)));
+      if (clamped !== settings.threads) {
+        settings.threads = clamped;
+        coreOptsChanged = true;
+      }
+    }
+    if (typeof partial.hashMb === 'number' && Number.isFinite(partial.hashMb)) {
+      const clamped = Math.max(32, Math.min(2048, Math.floor(partial.hashMb)));
+      if (clamped !== settings.hashMb) {
+        settings.hashMb = clamped;
+        coreOptsChanged = true;
+      }
+    }
+
+    savePreferences();
+    if (coreOptsChanged && engine) {
+      await engine.updateOptions(settings.threads, settings.hashMb);
+    }
     broadcastState();
     return { ok: true };
+  });
+
+  // Hidden Debug Mode IPC
+  ipcMain.handle('debug:set-mode', (_ev, enabled: boolean) => {
+    debugModeEnabled = Boolean(enabled);
+    if (!debugModeEnabled) {
+      if (activeWebviewContents && !activeWebviewContents.isDestroyed()) {
+        activeWebviewContents.closeDevTools();
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.closeDevTools();
+      }
+    } else {
+      broadcastDebugStatus();
+    }
+    return { ok: true, enabled: debugModeEnabled };
+  });
+
+  ipcMain.handle('debug:open-inspector', () => {
+    if (!debugModeEnabled) return { ok: false };
+    if (activeWebviewContents && !activeWebviewContents.isDestroyed()) {
+      activeWebviewContents.openDevTools({ mode: 'detach' });
+      return { ok: true };
+    }
+    return { ok: false };
   });
 
   // Native WebView WebSocket IPC channels
@@ -664,6 +857,11 @@ function registerIpcHandlers(): void {
     socketBridge.handleWebViewFrame(msg);
   });
 
+  ipcMain.on('webview-ws:user-hint', (_ev, hint: { userId?: string; username?: string }) => {
+    socketBridge.setPageUserIdentity(hint?.userId, hint?.username);
+    broadcastDebugStatus();
+  });
+
   ipcMain.on('webview-ws:inject-result', () => {
     // Handled silently in release mode
   });
@@ -672,15 +870,23 @@ function registerIpcHandlers(): void {
 function wireBridgeEvents(): void {
   store.subscribe(() => broadcastState());
 
+  socketBridge.on('debug-frame', (rec: DebugFrameRecord) => {
+    if (debugModeEnabled && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('debug:frame', rec);
+    }
+  });
+
   socketBridge.on('match-started', () => {
     cancelPendingAutoMove();
     cancelPendingAutoChat();
+    clearLastDecisionUi();
     prevEvalCpForChat = null;
     minEvalCpInMatch = 0;
     autoChat.resetForNewMatch();
     decisionEngine?.resetForNewGame();
     cloudBook.prefetchOpponentBranchesAsync(STARTPOS_FEN);
     void engine?.newGame();
+    broadcastState();
 
     if (!store.getState().isSpectator) {
       scheduleAutoChat('OPENING');
@@ -694,6 +900,9 @@ function wireBridgeEvents(): void {
     'board-updated',
     (info: { lastOppMove: string | null; wasCapture: boolean }) => {
       autoChat.onTurnChanged();
+      if (info.lastOppMove === null) {
+        clearLastDecisionUi();
+      }
       if (settings.autoAnalyzeOnTurn && store.canBotSearchOrMove()) {
         void runAnalysis(info.lastOppMove, info.wasCapture, true);
       }
@@ -714,6 +923,8 @@ function wireBridgeEvents(): void {
 
   socketBridge.on('game-ended', (info: { result?: GameResultKind }) => {
     cancelPendingAutoMove();
+    clearLastDecisionUi();
+    broadcastState();
     if (store.getState().isSpectator) return;
 
     let endEvent: ChatEventKind | null = null;
@@ -730,7 +941,6 @@ function wireBridgeEvents(): void {
     }
   });
 
-  // Periodic check for slow opponent (> 25s thinking) to trigger natural chat
   oppSlowCheckInterval = setInterval(() => {
     if (!settings.autoChatEnabled) return;
     const st = store.getState();
@@ -750,6 +960,9 @@ app.on('web-contents-created', (_event, contents) => {
 });
 
 app.whenReady().then(async () => {
+  loadSavedPreferences();
+  installNetworkAdBlocker();
+
   const resources = autoDetectCoreResources();
   if (resources.bookPath) {
     book.loadFromFile(resources.bookPath, 'cache');

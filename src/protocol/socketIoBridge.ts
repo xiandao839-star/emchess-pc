@@ -1,10 +1,12 @@
 /**
- * SocketIoBridge — 100% Native WebSocket Bridge (NO VPN, NO DOM click simulation).
+ * SocketIoBridge — 100% Native WebSocket Bridge (NO VPN, NO DOM move clicks).
  *
- * - Captures IN/OUT WebSocket & Socket.IO frames from the embedded WebView preload hook.
- * - Automatically learns outgoing move & chat packet templates (binary or JSON/Socket.IO).
- * - Automatically detects player side (Red/Black) and Spectator mode.
- * - Encodes outgoing move & chat packets for direct ws.send() injection.
+ * - Captures IN/OUT WebSocket frames from WebView preload hook.
+ * - Automatically tracks ZigaSessionContext (roomId, tableId, 4-byte binaryRoomHeader,
+ *   myUserId, myUsername, transportMode) from login/profile/room/start frames.
+ * - Auto-detects Red/Black side & Spectator mode by matching logged-in identity against seats.
+ * - Directly encodes Move 1 outgoing Ziga packets without requiring a prior "bait" move.
+ * - Emits live packet diagnostics for the Hidden Debug Panel when enabled.
  */
 
 import { EventEmitter } from 'events';
@@ -24,13 +26,16 @@ import {
   CapturedMoveTemplate,
   captureTextChatTemplate,
   captureTextMoveTemplate,
+  createEmptySessionContext,
   decodeBinaryZigaFrame,
   decodeSocketIoTextFrame,
   EncodedWsPayload,
   encodeOutgoingChatPacket,
   encodeOutgoingMovePacket,
   GameResultKind,
+  toHexCompact,
   ZigaEvent,
+  ZigaSessionContext,
 } from './zigaProtocol';
 
 export interface WebViewFrameMessage {
@@ -44,12 +49,21 @@ export interface WebViewFrameMessage {
   injected?: boolean;
 }
 
+export interface DebugFrameRecord {
+  timestamp: number;
+  direction: 'IN' | 'OUT';
+  isBinary: boolean;
+  size: number;
+  preview: string;
+  decoded: string;
+}
+
 export class SocketIoWebViewBridge extends EventEmitter {
   private rotated180 = false;
   private activeSocketConnected = false;
   private moveTemplate: CapturedMoveTemplate | null = null;
   private chatTemplate: CapturedChatTemplate | null = null;
-  private knownUserId: string | null = null;
+  private readonly session: ZigaSessionContext = createEmptySessionContext();
   private lastOpponentTurnStartMs = 0;
 
   constructor(private readonly store: MatchStore) {
@@ -74,6 +88,35 @@ export class SocketIoWebViewBridge extends EventEmitter {
 
   public hasCapturedChatTemplate(): boolean {
     return this.chatTemplate !== null;
+  }
+
+  public getSessionContext(): Readonly<ZigaSessionContext> {
+    return this.session;
+  }
+
+  public getDebugSnapshot() {
+    const st = this.store.getState();
+    return {
+      roomId: this.session.roomId !== null ? String(this.session.roomId) : '--',
+      tableId: this.session.tableId !== null ? String(this.session.tableId) : '--',
+      myUserId: this.session.myUserId ?? '--',
+      myUsername: this.session.myUsername ?? '--',
+      mySide: st.isSpectator ? 'SPECTATOR' : st.redBottom ? 'RED (w)' : 'BLACK (b)',
+      turn: extractTurnChar(st.currentFen),
+      phase: st.phase,
+      transportMode: this.session.transportMode,
+      hasRoomHeader: this.session.binaryRoomHeader !== null,
+      hasMoveTemplate: this.moveTemplate !== null,
+    };
+  }
+
+  /**
+   * Accepts passive identity hint read from page storage (when session cookie/token
+   * logged in before WebSocket opened).
+   */
+  public setPageUserIdentity(userId?: string | null, username?: string | null): void {
+    if (userId && userId.trim()) this.session.myUserId = userId.trim();
+    if (username && username.trim()) this.session.myUsername = username.trim();
   }
 
   public getOpponentTurnStartMs(): number {
@@ -104,20 +147,25 @@ export class SocketIoWebViewBridge extends EventEmitter {
   }
 
   /**
-   * Builds a live WebSocket move packet matching the active session's captured wire template
-   * (or standard Ziga binary CMD_MOVE=28 wire format).
+   * Builds a live WebSocket move packet immediately (Move 1 included, zero bait move)
+   * using captured template or direct Ziga binary/text wire encoding + live roomId/header.
    */
   public buildMovePayload(uciMove: string): EncodedWsPayload | null {
     const state = this.store.getState();
-    return encodeOutgoingMovePacket(uciMove, state.redBottom, this.rotated180, this.moveTemplate);
+    return encodeOutgoingMovePacket(
+      uciMove,
+      state.redBottom,
+      this.rotated180,
+      this.moveTemplate,
+      this.session
+    );
   }
 
   /**
-   * Builds a live WebSocket chat packet matching the active session's captured chat template
-   * (or standard Ziga binary CMD_CHAT_OUT_17=23 wire format).
+   * Builds a live WebSocket chat packet using captured template or direct Ziga wire format.
    */
   public buildChatPayload(messageText: string): EncodedWsPayload | null {
-    return encodeOutgoingChatPacket(messageText, this.chatTemplate);
+    return encodeOutgoingChatPacket(messageText, this.chatTemplate, this.session);
   }
 
   /**
@@ -131,8 +179,15 @@ export class SocketIoWebViewBridge extends EventEmitter {
     }
 
     let event: ZigaEvent | null = null;
+    let rawSize = 0;
+    let preview = '';
+
     if (msg.isBinary && msg.base64) {
       const bytes = Buffer.from(msg.base64, 'base64');
+      rawSize = bytes.length;
+      preview = toHexCompact(bytes, 40);
+      this.session.transportMode = 'binary';
+
       if (msg.direction === 'OUT' && !msg.injected) {
         const mvTpl = captureBinaryMoveTemplate(bytes);
         if (mvTpl) this.moveTemplate = mvTpl;
@@ -141,6 +196,16 @@ export class SocketIoWebViewBridge extends EventEmitter {
       }
       event = decodeBinaryZigaFrame(msg.direction, bytes, state.redBottom, this.rotated180);
     } else if (!msg.isBinary && msg.text) {
+      rawSize = msg.text.length;
+      preview = msg.text.length > 180 ? msg.text.slice(0, 180) + '…' : msg.text;
+      const sioPrefixMatch = msg.text.trim().match(/^(42(?:\/[^,\[]+,)?)/);
+      if (sioPrefixMatch) {
+        this.session.transportMode = 'socketio';
+        this.session.socketioPrefix = sioPrefixMatch[1];
+      } else if (msg.text.trim().startsWith('{')) {
+        this.session.transportMode = 'json';
+      }
+
       if (msg.direction === 'OUT' && !msg.injected) {
         const mvTpl = captureTextMoveTemplate(msg.text);
         if (mvTpl) this.moveTemplate = mvTpl;
@@ -150,34 +215,110 @@ export class SocketIoWebViewBridge extends EventEmitter {
       event = decodeSocketIoTextFrame(msg.direction, msg.text, state.redBottom, this.rotated180);
     }
 
+    // Emit raw diagnostic record for Hidden Debug Panel (excluding noisy heartbeats)
+    const isHeartbeat = event?.kind === 'signal' && event.signalType === 'HEARTBEAT';
+    if (!isHeartbeat && rawSize > 0) {
+      const decodedSummary = !event
+        ? 'RAW'
+        : event.kind === 'move'
+        ? `MOVE ${event.uciMove}${event.remainSeconds >= 0 ? ` (${event.remainSeconds}s)` : ''}`
+        : `SIG ${event.signalType} cmd=0x${event.commandByte.toString(16).toUpperCase()}${
+            event.roomId !== undefined ? ` room=${event.roomId}` : ''
+          }${event.redBottom !== undefined ? ` side=${event.redBottom ? 'RED' : 'BLACK'}` : ''}${
+            event.isSpectator ? ' SPECTATOR' : ''
+          }`;
+      const dbg: DebugFrameRecord = {
+        timestamp: msg.timestamp,
+        direction: msg.direction,
+        isBinary: msg.isBinary,
+        size: rawSize,
+        preview,
+        decoded: decodedSummary,
+      };
+      this.emit('debug-frame', dbg);
+    }
+
     if (!event) return null;
 
+    this.updateSessionFromEvent(event);
     this.applyEventToStore(event, msg);
     return event;
+  }
+
+  private updateSessionFromEvent(event: ZigaEvent): void {
+    if (event.kind === 'move') {
+      if (event.binaryHeader) this.session.binaryRoomHeader = event.binaryHeader;
+      if (event.roomId !== undefined) this.session.roomId = event.roomId;
+      return;
+    }
+
+    if (event.binaryHeader) this.session.binaryRoomHeader = event.binaryHeader;
+    if (event.roomId !== undefined) this.session.roomId = event.roomId;
+    if (event.tableId !== undefined) this.session.tableId = event.tableId;
+    if (event.sessionId !== undefined) this.session.sessionId = event.sessionId;
+    if (event.myUserId) this.session.myUserId = event.myUserId;
+    if (event.myUsername) this.session.myUsername = event.myUsername;
   }
 
   private resolveAutoSideFromSignal(sig: Extract<ZigaEvent, { kind: 'signal' }>): {
     redBottom?: boolean;
     isSpectator?: boolean;
   } {
-    if (sig.myUserId) {
-      this.knownUserId = sig.myUserId;
-    }
-
     let redBottom = sig.redBottom;
     let isSpectator = sig.isSpectator;
 
-    const uid = sig.myUserId ?? this.knownUserId;
-    if (uid && (sig.redUserId || sig.blackUserId)) {
-      if (sig.redUserId && uid === sig.redUserId) {
+    const uid = sig.myUserId ?? this.session.myUserId;
+    const uname = (sig.myUsername ?? this.session.myUsername)?.toLowerCase();
+
+    const matchesMe = (targetId?: string, targetName?: string): boolean => {
+      if (uid && targetId && uid === targetId) return true;
+      if (uname && targetName && uname === targetName.toLowerCase()) return true;
+      return false;
+    };
+
+    // 1. Direct Red / Black ID or username comparison
+    if (redBottom === undefined && (uid || uname)) {
+      const isRed = matchesMe(sig.redUserId, sig.redUsername);
+      const isBlack = matchesMe(sig.blackUserId, sig.blackUsername);
+      if (isRed) {
         redBottom = true;
         isSpectator = false;
-      } else if (sig.blackUserId && uid === sig.blackUserId) {
+      } else if (isBlack) {
         redBottom = false;
         isSpectator = false;
-      } else if (sig.redUserId && sig.blackUserId) {
+      } else if ((sig.redUserId || sig.redUsername) && (sig.blackUserId || sig.blackUsername)) {
         isSpectator = true;
       }
+    }
+
+    // 2. Match against seats/players array
+    if (redBottom === undefined && sig.seats && sig.seats.length > 0 && (uid || uname)) {
+      let foundSeat = false;
+      for (const seat of sig.seats) {
+        if (matchesMe(seat.userId, seat.username)) {
+          foundSeat = true;
+          if (seat.isRed !== undefined) {
+            redBottom = seat.isRed;
+          } else if (seat.seatIndex === 0 || seat.seatIndex === 1) {
+            redBottom = seat.seatIndex === 0;
+          }
+          isSpectator = false;
+          break;
+        }
+      }
+      if (!foundSeat && sig.seats.length >= 2 && isSpectator === undefined) {
+        isSpectator = true;
+      }
+    }
+
+    // 3. Ziga binary CMD_GAME_STATE_2C byte7 fallback when explicit seat metadata is absent
+    if (
+      redBottom === undefined &&
+      sig.commandByte === 44 &&
+      sig.signalType === 'MATCH_STARTED' &&
+      (sig.byte7 === 0 || sig.byte7 === 1)
+    ) {
+      redBottom = sig.byte7 === 0;
     }
 
     return { redBottom, isSpectator };
@@ -202,8 +343,9 @@ export class SocketIoWebViewBridge extends EventEmitter {
           break;
 
         case 'MATCH_STARTED':
-        case 'NEW_MATCH':
+        case 'NEW_MATCH': {
           this.clearOpponentTurnTimer();
+          // Always cleanly reset board to startpos (or synced FEN) on new match
           this.store.dispatch({
             type: 'MatchStarted',
             incrementMatchCount: true,
@@ -221,14 +363,15 @@ export class SocketIoWebViewBridge extends EventEmitter {
               isSpectator: resolved.isSpectator ?? false,
             });
           }
-          if (!this.store.getState().isSpectator && this.store.getState().phase === 'WAITING_OPPONENT') {
+          const afterStart = this.store.getState();
+          if (!afterStart.isSpectator && afterStart.phase === 'WAITING_OPPONENT') {
             this.markOpponentTurnStarted(raw.timestamp);
           }
-          this.emit('match-started', this.store.getState());
+          this.emit('match-started', afterStart);
           break;
+        }
 
-        case 'GAME_START_OR_STATE':
-        case 'ROOM_SYNC':
+        case 'GAME_START_OR_STATE': {
           if (event.fen) {
             this.store.dispatch({
               type: 'BoardSync',
@@ -246,6 +389,39 @@ export class SocketIoWebViewBridge extends EventEmitter {
               this.clearOpponentTurnTimer();
             }
             this.emit('board-updated', { state: updated, lastOppMove: null, wasCapture: false });
+          } else if (!state.matchActive) {
+            // Binary CMD_GAME_STATE_24 starting a fresh game without ASCII FEN -> reset board cleanly!
+            this.clearOpponentTurnTimer();
+            this.store.dispatch({
+              type: 'MatchStarted',
+              incrementMatchCount: true,
+              redBottom: resolved.redBottom,
+              isSpectator: resolved.isSpectator ?? false,
+            });
+            this.emit('match-started', this.store.getState());
+          } else {
+            if (resolved.isSpectator !== undefined) {
+              this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
+            }
+            if (resolved.redBottom !== undefined && !resolved.isSpectator) {
+              this.store.dispatch({ type: 'ManualSideToggle', redBottom: resolved.redBottom });
+            }
+          }
+          break;
+        }
+
+        case 'ROOM_SYNC':
+          if (event.fen) {
+            this.store.dispatch({
+              type: 'BoardSync',
+              redBottom: resolved.redBottom ?? state.redBottom,
+              syncedFen: event.fen,
+              turn: event.turn ?? extractTurnChar(event.fen),
+              resetHistory: true,
+              reason: 'ROOM_SYNC_FEN',
+              isSpectator: resolved.isSpectator,
+            });
+            this.emit('board-updated', { state: this.store.getState(), lastOppMove: null, wasCapture: false });
           } else {
             if (resolved.isSpectator !== undefined) {
               this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
@@ -280,12 +456,16 @@ export class SocketIoWebViewBridge extends EventEmitter {
     const uci = event.uciMove.toLowerCase();
 
     if (event.direction === 'OUT') {
-      // Auto side confirmation: if we make the very first move from startpos, we are definitely Red
-      const isStartpos = extractPlacement(state.currentFen) === extractPlacement(STARTPOS_FEN);
-      if (isStartpos && (!state.sideConfirmed || !state.redBottom)) {
+      // If we are in lobby / post-game and send a move from startpos, auto-start fresh game as Red
+      if (!state.matchActive && isLegalMoveStrict(STARTPOS_FEN, uci, true)) {
+        this.store.dispatch({ type: 'MatchStarted', incrementMatchCount: true, redBottom: true, isSpectator: false });
+      }
+      const curState = this.store.getState();
+      const isStartpos = extractPlacement(curState.currentFen) === extractPlacement(STARTPOS_FEN);
+      if (isStartpos && (!curState.sideConfirmed || !curState.redBottom)) {
         this.store.dispatch({ type: 'ManualSideToggle', redBottom: true });
       }
-      if (state.isSpectator) {
+      if (curState.isSpectator) {
         this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: false });
       }
       if (!raw.injected) {
@@ -301,9 +481,20 @@ export class SocketIoWebViewBridge extends EventEmitter {
       return;
     }
 
-    // Auto side detection on opening move: if an IN move arrives on startpos, Red moved (opponent), so we are Black!
-    const isStartpos = extractPlacement(state.currentFen) === extractPlacement(STARTPOS_FEN);
-    if (isStartpos && state.moveHistory.length === 0 && !state.isSpectator && state.redBottom) {
+    // If previous match ended (stuck on old FEN / IN_LOBBY) and a legal startpos opening move arrives,
+    // immediately reset to a fresh match as Black!
+    if (!state.matchActive && isLegalMoveStrict(STARTPOS_FEN, uci, true)) {
+      this.store.dispatch({
+        type: 'MatchStarted',
+        incrementMatchCount: true,
+        redBottom: false,
+        isSpectator: false,
+      });
+    }
+
+    const latestPre = this.store.getState();
+    const isStartpos = extractPlacement(latestPre.currentFen) === extractPlacement(STARTPOS_FEN);
+    if (isStartpos && latestPre.moveHistory.length === 0 && !latestPre.isSpectator && latestPre.redBottom) {
       this.store.dispatch({ type: 'ManualSideToggle', redBottom: false });
     }
 
@@ -324,7 +515,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
         });
       }
     } else if (raw.isBinary && raw.base64) {
-      // Auto-detect 180-degree board coordinate flip on server
+      // Auto-detect 180-degree coordinate flip
       const rotated = decodeBinaryZigaFrame(
         'IN',
         Buffer.from(raw.base64, 'base64'),

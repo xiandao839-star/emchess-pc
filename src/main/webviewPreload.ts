@@ -1,11 +1,11 @@
 /**
- * WebView Preload Hook — 100% Native WebSocket Observer & Packet Injector.
+ * WebView Preload Hook — 100% Native WebSocket Observer, Packet Injector & Ad Blocker.
  *
  * - Captures IN/OUT WebSocket frames directly inside the guest page main world.
- * - Keeps live references to active open WebSocket instances and NativeWebSocket.prototype.send.
- * - Executes direct originalSend.call(activeSocket, payload) for Auto-Move & Auto-Chat
- *   without touching DOM inputs or simulating mouse clicks.
- * - Locks down DevTools shortcuts & context menu inside the guest page.
+ * - Executes direct originalSend.call(target.ws, payload) for Auto-Move & Auto-Chat
+ *   without touching game canvas or chat DOM inputs.
+ * - Passively reads logged-in user profile hint from storage for instant seat matching.
+ * - Hides banner ads via CSS and auto-dismisses ad popup modals via MutationObserver.
  */
 
 import * as crypto from 'crypto';
@@ -19,7 +19,6 @@ interface InjectPayload {
   text?: string;
 }
 
-// Forward captured frames from page-world hook -> Electron Main
 window.addEventListener('message', (event: MessageEvent) => {
   if (
     event.source !== window ||
@@ -45,6 +44,11 @@ window.addEventListener('message', (event: MessageEvent) => {
       timestamp: payload.timestamp,
       injected: payload.injected === true,
     });
+  } else if (payload.kind === 'user-hint') {
+    ipcRenderer.send('webview-ws:user-hint', {
+      userId: payload.userId || '',
+      username: payload.username || '',
+    });
   } else if (payload.kind === 'inject-result') {
     ipcRenderer.send('webview-ws:inject-result', {
       ok: payload.ok === true,
@@ -53,7 +57,6 @@ window.addEventListener('message', (event: MessageEvent) => {
   }
 });
 
-// Forward native WS send commands from Electron Main -> page-world hook
 ipcRenderer.on('webview-ws:inject-send', (_ev, msg: InjectPayload) => {
   window.postMessage(
     {
@@ -93,7 +96,7 @@ window.addEventListener(
   true
 );
 
-// Inject WebSocket hook + native originalSend injector into guest page main world
+// Inject WebSocket hook + passive user-identity hint + banner/popup ad cleaner
 const injectScript = `
 (function () {
   if (window.__emNativeWsInstalled) return;
@@ -216,7 +219,6 @@ const injectScript = `
     return null;
   }
 
-  // Handle native ws.send() injection requests from Electron Main
   window.addEventListener('message', function (ev) {
     if (ev.source !== window || !ev.data || ev.data.__emNonce !== NONCE || ev.data.__dir !== 'to-page') {
       return;
@@ -276,6 +278,7 @@ const injectScript = `
 
     ws.addEventListener('open', function () {
       window.postMessage({ __emNonce: NONCE, __dir: 'from-page', kind: 'open', url: urlStr }, '*');
+      probeStoredUserIdentity();
     });
 
     ws.addEventListener('close', function () {
@@ -303,8 +306,169 @@ const injectScript = `
   HookedWebSocket.OPEN = NativeWebSocket.OPEN;
   HookedWebSocket.CLOSING = NativeWebSocket.CLOSING;
   HookedWebSocket.CLOSED = NativeWebSocket.CLOSED;
-
   window.WebSocket = HookedWebSocket;
+
+  // Passively read logged-in userId/username from web storage for instant seat detection
+  function probeStoredUserIdentity() {
+    try {
+      const storages = [window.localStorage, window.sessionStorage];
+      let foundId = '';
+      let foundName = '';
+      for (const st of storages) {
+        if (!st) continue;
+        for (let i = 0; i < st.length; i++) {
+          const k = st.key(i) || '';
+          const v = st.getItem(k) || '';
+          const lk = k.toLowerCase();
+          if ((lk === 'userid' || lk === 'uid' || lk === 'user_id') && v && !foundId) {
+            foundId = v.trim();
+          }
+          if ((lk === 'username' || lk === 'displayname' || lk === 'nickname' || lk === 'user_name') && v && !foundName) {
+            foundName = v.trim();
+          }
+          if (v.startsWith('{') && v.endsWith('}') && v.length < 4096) {
+            try {
+              const obj = JSON.parse(v);
+              if (obj && typeof obj === 'object') {
+                const idVal = obj.userId || obj.uid || obj.id || (obj.user && (obj.user.id || obj.user.uid));
+                const nameVal = obj.username || obj.userName || obj.displayName || obj.nickname || (obj.user && (obj.user.username || obj.user.name));
+                if (idVal && !foundId) foundId = String(idVal);
+                if (nameVal && !foundName) foundName = String(nameVal);
+              }
+            } catch (e) {}
+          }
+        }
+      }
+      if (foundId || foundName) {
+        window.postMessage({
+          __emNonce: NONCE,
+          __dir: 'from-page',
+          kind: 'user-hint',
+          userId: foundId,
+          username: foundName
+        }, '*');
+      }
+    } catch (e) {}
+  }
+
+  // Ad Blocker CSS + Popup Modal Auto-Closer (scoped strictly to ads, never touches game canvas)
+  function installAdCleaner() {
+    if (document.getElementById('__em_ad_cleaner_css')) return;
+    const style = document.createElement('style');
+    style.id = '__em_ad_cleaner_css';
+    style.textContent = [
+      'ins.adsbygoogle,',
+      '.adsbygoogle,',
+      '[id^="google_ads"],',
+      '[id*="google_ads"],',
+      '[id^="div-gpt-ad"],',
+      '[class*="ad-banner"],',
+      '[class*="banner-ad"],',
+      '[class*="ads-banner"],',
+      '[class*="ads-container"],',
+      '[class*="ads-wrapper"],',
+      '[class*="ad-sidebar"],',
+      '[class*="floating-ad"],',
+      '[class*="sticky-ad"],',
+      '[class*="popup-ad"],',
+      '[class*="ad-popup"],',
+      '[class*="modal-ad"],',
+      'iframe[src*="googlesyndication"],',
+      'iframe[src*="doubleclick"],',
+      'iframe[src*="googleadservices"],',
+      'iframe[src*="adservice"],',
+      'iframe[src*="admicro"],',
+      'iframe[src*="adtima"],',
+      'iframe[src*="eclick"],',
+      'iframe[src*="mgid"],',
+      'iframe[src*="taboola"],',
+      'iframe[src*="popads"] { display: none !important; visibility: hidden !important; pointer-events: none !important; width: 0 !important; height: 0 !important; }'
+    ].join('\\n');
+    (document.head || document.documentElement).appendChild(style);
+  }
+
+  function isLikelyAdOverlay(el) {
+    if (!el || el.nodeType !== 1) return false;
+    // Never touch elements containing the Xiangqi game canvas
+    if (el.tagName === 'CANVAS' || el.querySelector('canvas')) return false;
+
+    const idCls = ((el.id || '') + ' ' + (typeof el.className === 'string' ? el.className : '')).toLowerCase();
+    if (/(^|[\\s_-])(ads?|banner-ad|ad-modal|ad-popup|popup-ad|modal-ad|adsbygoogle|google_ads|interstitial)([\\s_-]|$)/.test(idCls)) {
+      return true;
+    }
+    if (el.querySelector('ins.adsbygoogle, iframe[src*="doubleclick"], iframe[src*="googlesyndication"], iframe[src*="admicro"], iframe[src*="adtima"]')) {
+      return true;
+    }
+    const style = window.getComputedStyle(el);
+    if ((style.position === 'fixed' || style.position === 'absolute') && Number(style.zIndex || 0) >= 100) {
+      const txt = (el.innerText || '').toLowerCase();
+      if (txt.includes('quảng cáo') || txt.includes('skip ad') || txt.includes('bỏ qua quảng cáo') || txt.includes('advertisement')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function dismissAdPopups() {
+    try {
+      installAdCleaner();
+      const candidates = document.querySelectorAll(
+        'div[class*="modal"], div[class*="popup"], div[class*="overlay"], div[class*="ad"], aside[class*="ad"], ins.adsbygoogle'
+      );
+      candidates.forEach(function (el) {
+        if (!isLikelyAdOverlay(el)) return;
+        const closeBtn = el.querySelector(
+          'button[aria-label*="close" i], button[class*="close" i], .close, .btn-close, [data-dismiss="modal"], [class*="skip" i]'
+        );
+        if (closeBtn && typeof closeBtn.click === 'function') {
+          closeBtn.click();
+        } else {
+          // Try finding small close button by text ('×', '✕', 'Đóng', 'Bỏ qua')
+          const btns = el.querySelectorAll('button, a, span');
+          let clicked = false;
+          for (let i = 0; i < btns.length; i++) {
+            const t = (btns[i].textContent || '').trim().toLowerCase();
+            if (t === '×' || t === '✕' || t === 'x' || t === 'đóng' || t === 'bỏ qua' || t === 'skip') {
+              if (typeof btns[i].click === 'function') {
+                btns[i].click();
+                clicked = true;
+                break;
+              }
+            }
+          }
+          if (!clicked) {
+            el.style.setProperty('display', 'none', 'important');
+          }
+        }
+      });
+    } catch (e) {}
+  }
+
+  function startAdObserver() {
+    installAdCleaner();
+    dismissAdPopups();
+    probeStoredUserIdentity();
+
+    let scheduled = false;
+    const observer = new MutationObserver(function () {
+      if (scheduled) return;
+      scheduled = true;
+      setTimeout(function () {
+        scheduled = false;
+        dismissAdPopups();
+      }, 250);
+    });
+    if (document.documentElement) {
+      observer.observe(document.documentElement, { childList: true, subtree: true });
+    }
+    setInterval(dismissAdPopups, 3000);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', startAdObserver, { once: true });
+  } else {
+    startAdObserver();
+  }
 })();
 `;
 

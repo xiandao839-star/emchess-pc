@@ -1,12 +1,12 @@
 /**
- * ZigaProtocol — Native WebSocket binary & Socket.IO/JSON decoder + outgoing packet encoder.
+ * ZigaProtocol — Native WebSocket binary & Socket.IO/JSON decoder + direct outgoing packet encoder.
  *
- * Supports BOTH:
- *  1. Ziga binary WebSocket payloads (CMD_MOVE=28, CMD_CHAT_OUT_17=23, CMD_GAME_STATE_2C=44,
- *     CMD_MATCH_INFO_C6=198, CMD_GAME_END_8A=138, CMD_GAME_END_FD=253, CMD_ROOM_SYNC_1B/33, etc.)
- *  2. Socket.IO / Engine.IO / JSON text frames (e.g. `42["move", {...}]`, `42["chat", {...}]`, etc.)
- *  3. Automatic template capture of outgoing move & chat packets so ws.send() injection
- *     mirrors the live session's exact header, opcode, sequence ID, and wire schema.
+ * - Decodes Ziga binary WebSocket frames (CMD_MOVE=28, CMD_CHAT_OUT_17=23, CMD_GAME_STATE_2C=44,
+ *   CMD_GAME_STATE_24=36, CMD_MATCH_INFO_C6=198, CMD_ROOM_SYNC_1B/33, CMD_GAME_END_8A/FD, etc.)
+ *   and Socket.IO / JSON text frames.
+ * - Extracts roomId / tableId / 4-byte binary room header & logged-in user identity automatically
+ *   from incoming login, profile, room sync, and match-start frames.
+ * - Encodes outgoing Ziga move & chat packets directly without needing a prior manual "bait" move.
  */
 
 export const ZIGA_CMD = {
@@ -43,6 +43,37 @@ export type SignalType =
 
 export type GameResultKind = 'win' | 'loss' | 'draw';
 
+export interface SeatIdentityInfo {
+  userId?: string;
+  username?: string;
+  isRed?: boolean;
+  seatIndex?: number;
+}
+
+export interface ZigaSessionContext {
+  roomId: string | number | null;
+  tableId: string | number | null;
+  sessionId: string | number | null;
+  binaryRoomHeader: Uint8Array | null;
+  transportMode: 'binary' | 'socketio' | 'json';
+  socketioPrefix: string;
+  myUserId: string | null;
+  myUsername: string | null;
+}
+
+export function createEmptySessionContext(): ZigaSessionContext {
+  return {
+    roomId: null,
+    tableId: null,
+    sessionId: null,
+    binaryRoomHeader: null,
+    transportMode: 'binary',
+    socketioPrefix: '42',
+    myUserId: null,
+    myUsername: null,
+  };
+}
+
 export type ZigaEvent =
   | {
       kind: 'move';
@@ -54,6 +85,8 @@ export type ZigaEvent =
       uciMove: string;
       rawPayloadLen: number;
       remainSeconds: number;
+      binaryHeader?: Uint8Array;
+      roomId?: string | number;
     }
   | {
       kind: 'signal';
@@ -69,8 +102,16 @@ export type ZigaEvent =
       turn?: 'w' | 'b';
       isSpectator?: boolean;
       myUserId?: string;
+      myUsername?: string;
       redUserId?: string;
+      redUsername?: string;
       blackUserId?: string;
+      blackUsername?: string;
+      seats?: SeatIdentityInfo[];
+      roomId?: string | number;
+      tableId?: string | number;
+      sessionId?: string | number;
+      binaryHeader?: Uint8Array;
       gameResult?: GameResultKind;
     };
 
@@ -91,7 +132,7 @@ export type CapturedMoveTemplate =
     }
   | {
       kind: 'socketio';
-      prefix: string; // e.g. '42' or '42/game,'
+      prefix: string;
       eventName: string;
       sampleObj: Record<string, unknown>;
       format: 'uci' | 'from_to_sq' | 'xy_num';
@@ -100,7 +141,7 @@ export type CapturedMoveTemplate =
     }
   | {
       kind: 'json';
-      wrapperKey: string | null; // 'data' if nested
+      wrapperKey: string | null;
       rootSample: Record<string, unknown>;
       sampleObj: Record<string, unknown>;
       format: 'uci' | 'from_to_sq' | 'xy_num';
@@ -111,7 +152,7 @@ export type CapturedMoveTemplate =
 export type CapturedChatTemplate =
   | {
       kind: 'binary';
-      prefixBytes: Uint8Array; // bytes before 2-byte UTF-8 length + text (after optional frame length prefix)
+      prefixBytes: Uint8Array;
       hasFrameLengthPrefix: boolean;
       hasTextLengthPrefix: boolean;
       suffixBytes: Uint8Array;
@@ -188,8 +229,43 @@ export function uciToZigaCoords(
   return [fc, fr, tc, tr];
 }
 
+function extractBinaryHeader4(payload: Uint8Array, cmdOffset: number): Uint8Array | undefined {
+  if (payload.length < cmdOffset + 5) return undefined;
+  const hdr = new Uint8Array(payload.slice(cmdOffset + 1, cmdOffset + 5));
+  const nonZero = hdr[0] !== 0 || hdr[1] !== 0 || hdr[2] !== 0 || hdr[3] !== 0;
+  return nonZero ? hdr : undefined;
+}
+
+function header4ToRoomId(hdr: Uint8Array | undefined): number | undefined {
+  if (!hdr || hdr.length < 4) return undefined;
+  const val = ((hdr[0] << 24) >>> 0) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
+  return val > 0 ? val : undefined;
+}
+
 /**
- * 1:1 port of ZigaProtocolDecoder.decode(direction, payload, redBottom) for binary frames.
+ * Attempts to extract an embedded JSON object inside a binary WebSocket payload (if present).
+ */
+function tryExtractEmbeddedJson(payload: Uint8Array): Record<string, unknown> | null {
+  const text = Buffer.from(payload).toString('utf8');
+  const firstBrace = text.indexOf('{');
+  const lastBrace = text.lastIndexOf('}');
+  if (firstBrace < 0 || lastBrace <= firstBrace) return null;
+  const slice = text.slice(firstBrace, lastBrace + 1);
+  if (slice.length > 16384) return null;
+  try {
+    const parsed = JSON.parse(slice);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+/**
+ * Decodes Ziga binary WebSocket frames, extracting 4-byte room/session headers
+ * and any embedded metadata/JSON for immediate side & room resolution.
  */
 export function decodeBinaryZigaFrame(
   direction: 'IN' | 'OUT',
@@ -199,9 +275,22 @@ export function decodeBinaryZigaFrame(
 ): ZigaEvent | null {
   if (payload.length === 0) return null;
 
+  // Some web servers wrap plain JSON or Socket.IO text inside binary WebSocket frames
+  if (payload[0] === 0x7b || (payload[0] === 0x34 && payload[1] === 0x32)) {
+    const asText = Buffer.from(payload).toString('utf8');
+    const textEvent = decodeSocketIoTextFrame(direction, asText, redBottom, rotated180);
+    if (textEvent) return textEvent;
+  }
+
   const cmdOffset =
     payload.length >= 3 && ((payload[0] << 8) | payload[1]) === payload.length - 2 ? 2 : 0;
   const cmd = payload[cmdOffset];
+  const binaryHeader = extractBinaryHeader4(payload, cmdOffset);
+  const binRoomId = header4ToRoomId(binaryHeader);
+
+  // Check if binary packet carries an embedded JSON payload with seat/user/fen metadata
+  const embeddedObj = payload.length >= 16 ? tryExtractEmbeddedJson(payload) : null;
+  const embeddedMeta = embeddedObj ? extractMetaFromObject(embeddedObj) : null;
 
   switch (cmd) {
     case ZIGA_CMD.CMD_CHAT_OUT_17:
@@ -214,6 +303,8 @@ export function decodeBinaryZigaFrame(
         byte8: 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 32),
+        binaryHeader,
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_CHAT_IN_18:
@@ -226,6 +317,8 @@ export function decodeBinaryZigaFrame(
         byte8: 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 32),
+        binaryHeader,
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_ROOM_SYNC_1B:
@@ -238,11 +331,14 @@ export function decodeBinaryZigaFrame(
         byte7: payload.length > 7 ? payload[7] : 0,
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
-        rawHex: '',
+        rawHex: toHexCompact(payload, 48),
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_MOVE:
-      return decodeBinaryMove(direction, payload, cmdOffset, redBottom, rotated180);
+      return decodeBinaryMove(direction, payload, cmdOffset, redBottom, rotated180, binaryHeader, binRoomId);
 
     case ZIGA_CMD.CMD_GAME_STATE_24:
       return {
@@ -254,6 +350,9 @@ export function decodeBinaryZigaFrame(
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 64),
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_STATE_PROBE_27:
@@ -267,6 +366,9 @@ export function decodeBinaryZigaFrame(
         byte8: 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 64),
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_GAME_STATE_2C: {
@@ -277,6 +379,7 @@ export function decodeBinaryZigaFrame(
       else if (byte8 === 1) signalType = 'SEAT_READY';
       else if (byte8 === 2) signalType = 'SEAT_WAITING_READY';
       else signalType = 'GAME_END';
+
       return {
         kind: 'signal',
         direction,
@@ -285,7 +388,10 @@ export function decodeBinaryZigaFrame(
         byte7,
         byte8,
         rawPayloadLen: payload.length,
-        rawHex: '',
+        rawHex: toHexCompact(payload, 32),
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
     }
 
@@ -299,7 +405,10 @@ export function decodeBinaryZigaFrame(
         byte7: payload.length > 7 ? payload[7] : 0,
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
-        rawHex: '',
+        rawHex: toHexCompact(payload, 32),
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_HEARTBEAT_A8:
@@ -323,10 +432,28 @@ export function decodeBinaryZigaFrame(
         byte7: payload.length > 7 ? payload[7] : 0,
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
-        rawHex: '',
+        rawHex: toHexCompact(payload, 48),
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     default:
+      if (embeddedMeta && (embeddedMeta.myUserId || embeddedMeta.myUsername || embeddedMeta.fen || embeddedMeta.seats)) {
+        return {
+          kind: 'signal',
+          direction,
+          commandByte: cmd,
+          signalType: embeddedMeta.fen ? 'GAME_START_OR_STATE' : 'USER_INFO',
+          byte7: 0,
+          byte8: 0,
+          rawPayloadLen: payload.length,
+          rawHex: toHexCompact(payload, 48),
+          binaryHeader,
+          ...embeddedMeta,
+          roomId: embeddedMeta.roomId ?? binRoomId,
+        };
+      }
       return null;
   }
 }
@@ -336,7 +463,9 @@ function decodeBinaryMove(
   payload: Uint8Array,
   cmdOffset: number,
   redBottom: boolean,
-  rotated180: boolean
+  rotated180: boolean,
+  binaryHeader?: Uint8Array,
+  roomId?: number
 ): ZigaEvent | null {
   if (payload.length !== 15 && payload.length !== 11 && payload.length !== 13 && payload.length !== 9) {
     return null;
@@ -373,6 +502,8 @@ function decodeBinaryMove(
     uciMove,
     rawPayloadLen: payload.length,
     remainSeconds,
+    binaryHeader,
+    roomId,
   };
 }
 
@@ -388,15 +519,13 @@ export function captureBinaryMoveTemplate(payload: Uint8Array): CapturedMoveTemp
   if (cmdOffset + 8 >= payload.length) return null;
 
   const copy = new Uint8Array(payload);
-  // Byte at cmdOffset + 1 or cmdOffset + 4 is often a sequence/session byte in Ziga binary frames
-  const seqOffset = cmdOffset + 1 < cmdOffset + 5 ? cmdOffset + 1 : null;
   return {
     kind: 'binary',
     templateBytes: copy,
     cmdOffset,
     hasLengthPrefix,
-    seqOffset,
-    seqCounter: seqOffset !== null ? copy[seqOffset] : 0,
+    seqOffset: null, // bytes [cmdOffset+1..cmdOffset+4] are roomId/session header, DO NOT corrupt by incrementing!
+    seqCounter: 0,
   };
 }
 
@@ -410,7 +539,6 @@ export function captureBinaryChatTemplate(payload: Uint8Array): CapturedChatTemp
   const cmdOffset = hasFrameLengthPrefix ? 2 : 0;
   if (payload[cmdOffset] !== ZIGA_CMD.CMD_CHAT_OUT_17) return null;
 
-  // Locate 2-byte big-endian string length marker inside payload body
   let textLenOffset = -1;
   for (let i = cmdOffset + 1; i + 2 <= payload.length; i++) {
     const candidateLen = (payload[i] << 8) | payload[i + 1];
@@ -606,97 +734,195 @@ function findChatTextKey(obj: Record<string, unknown>): string | null {
   return null;
 }
 
+function writeRoomHeaderBytes(
+  target: Uint8Array,
+  offset: number,
+  session?: ZigaSessionContext | null
+): void {
+  if (!session) return;
+  if (session.binaryRoomHeader && session.binaryRoomHeader.length === 4) {
+    target.set(session.binaryRoomHeader, offset);
+    return;
+  }
+  const numericId =
+    typeof session.roomId === 'number'
+      ? session.roomId
+      : typeof session.tableId === 'number'
+      ? session.tableId
+      : typeof session.roomId === 'string' && /^\d+$/.test(session.roomId)
+      ? Number(session.roomId)
+      : null;
+  if (numericId !== null && numericId > 0) {
+    target[offset] = (numericId >>> 24) & 0xff;
+    target[offset + 1] = (numericId >>> 16) & 0xff;
+    target[offset + 2] = (numericId >>> 8) & 0xff;
+    target[offset + 3] = numericId & 0xff;
+  }
+}
+
 /**
- * Encodes a UCI move into a live WebSocket payload matching the captured outgoing template
- * (or standard Ziga binary CMD_MOVE=28 packet if no outgoing template was seen yet).
+ * Directly encodes a UCI move into a live Ziga outgoing WebSocket packet — works on Move 1
+ * with ZERO "bait move" by automatically embedding roomId / tableId / 4-byte binary room header
+ * learned from incoming room/start packets!
  */
 export function encodeOutgoingMovePacket(
   uciMove: string,
   redBottom: boolean,
   rotated180: boolean,
-  template: CapturedMoveTemplate | null
+  template: CapturedMoveTemplate | null,
+  session?: ZigaSessionContext | null
 ): EncodedWsPayload | null {
   const clean = uciMove.trim().toLowerCase();
   const coords = uciToZigaCoords(clean, redBottom, rotated180);
   if (!coords) return null;
   const [fc, fr, tc, tr] = coords;
 
-  if (!template || template.kind === 'binary') {
-    let bytes: Uint8Array;
-    let cmdOffset: number;
-    if (template && template.kind === 'binary') {
-      bytes = new Uint8Array(template.templateBytes);
-      cmdOffset = template.cmdOffset;
-      if (template.seqOffset !== null) {
-        template.seqCounter = (template.seqCounter + 1) & 0xff;
-        bytes[template.seqOffset] = template.seqCounter;
+  // 1. Use captured outgoing template if available (while keeping room header fresh!)
+  if (template) {
+    if (template.kind === 'binary') {
+      const bytes = new Uint8Array(template.templateBytes);
+      const cmdOffset = template.cmdOffset;
+      if (session?.binaryRoomHeader && session.binaryRoomHeader.length === 4) {
+        bytes.set(session.binaryRoomHeader, cmdOffset + 1);
       }
-    } else {
-      // Default Ziga 11-byte outgoing CMD_MOVE packet: [lenHi, lenLo, CMD_MOVE=28, 0,0,0,0, fc, fr, tc, tr]
-      bytes = new Uint8Array(11);
-      bytes[0] = 0;
-      bytes[1] = 9;
-      bytes[2] = ZIGA_CMD.CMD_MOVE;
-      cmdOffset = 2;
+      bytes[cmdOffset + 5] = fc & 0xff;
+      bytes[cmdOffset + 6] = fr & 0xff;
+      bytes[cmdOffset + 7] = tc & 0xff;
+      bytes[cmdOffset + 8] = tr & 0xff;
+      return {
+        isBinary: true,
+        base64: Buffer.from(bytes).toString('base64'),
+      };
     }
-    bytes[cmdOffset + 5] = fc & 0xff;
-    bytes[cmdOffset + 6] = fr & 0xff;
-    bytes[cmdOffset + 7] = tc & 0xff;
-    bytes[cmdOffset + 8] = tr & 0xff;
-    return {
-      isBinary: true,
-      base64: Buffer.from(bytes).toString('base64'),
-    };
-  }
 
-  // Socket.IO or JSON text move template
-  const payloadObj: Record<string, unknown> = { ...template.sampleObj };
-  if (template.format === 'uci' && template.uciKey) {
-    payloadObj[template.uciKey] = clean;
-  } else if (template.format === 'from_to_sq') {
-    payloadObj.from = clean.slice(0, 2);
-    payloadObj.to = clean.slice(2, 4);
-  } else if (template.format === 'xy_num' && template.coordKeys) {
-    const [k1, k2, k3, k4] = template.coordKeys;
-    payloadObj[k1] = fc;
-    payloadObj[k2] = fr;
-    payloadObj[k3] = tc;
-    payloadObj[k4] = tr;
-  }
+    const payloadObj: Record<string, unknown> = { ...template.sampleObj };
+    if (session?.roomId !== null && session?.roomId !== undefined && 'roomId' in payloadObj) {
+      payloadObj.roomId = session.roomId;
+    }
+    if (session?.tableId !== null && session?.tableId !== undefined && 'tableId' in payloadObj) {
+      payloadObj.tableId = session.tableId;
+    }
+    if (template.format === 'uci' && template.uciKey) {
+      payloadObj[template.uciKey] = clean;
+    } else if (template.format === 'from_to_sq') {
+      payloadObj.from = clean.slice(0, 2);
+      payloadObj.to = clean.slice(2, 4);
+    } else if (template.format === 'xy_num' && template.coordKeys) {
+      const [k1, k2, k3, k4] = template.coordKeys;
+      payloadObj[k1] = fc;
+      payloadObj[k2] = fr;
+      payloadObj[k3] = tc;
+      payloadObj[k4] = tr;
+    }
 
-  if (template.kind === 'socketio') {
+    if (template.kind === 'socketio') {
+      return {
+        isBinary: false,
+        text: `${template.prefix}${JSON.stringify([template.eventName, payloadObj])}`,
+      };
+    }
+
+    const root = template.wrapperKey
+      ? { ...template.rootSample, [template.wrapperKey]: payloadObj }
+      : payloadObj;
     return {
       isBinary: false,
-      text: `${template.prefix}${JSON.stringify([template.eventName, payloadObj])}`,
+      text: JSON.stringify(root),
     };
   }
 
-  const root = template.wrapperKey
-    ? { ...template.rootSample, [template.wrapperKey]: payloadObj }
-    : payloadObj;
+  // 2. Direct built-in encoder (NO bait move needed!) based on live session transport & roomId
+  const mode = session?.transportMode ?? 'binary';
+
+  if (mode === 'socketio' || mode === 'json') {
+    const obj: Record<string, unknown> = {
+      fromCol: fc,
+      fromRow: fr,
+      toCol: tc,
+      toRow: tr,
+      from: clean.slice(0, 2),
+      to: clean.slice(2, 4),
+      uci: clean,
+    };
+    if (session?.roomId !== null && session?.roomId !== undefined) obj.roomId = session.roomId;
+    if (session?.tableId !== null && session?.tableId !== undefined) obj.tableId = session.tableId;
+    if (session?.sessionId !== null && session?.sessionId !== undefined) obj.sessionId = session.sessionId;
+
+    if (mode === 'socketio') {
+      const prefix = session?.socketioPrefix || '42';
+      return {
+        isBinary: false,
+        text: `${prefix}${JSON.stringify(['move', obj])}`,
+      };
+    }
+    return {
+      isBinary: false,
+      text: JSON.stringify({ event: 'move', ...obj }),
+    };
+  }
+
+  // Direct Ziga 11-byte binary CMD_MOVE=28 wire format:
+  // [lenHi=0, lenLo=9, CMD_MOVE=28, roomHdr0..3, fromCol, fromRow, toCol, toRow]
+  const bytes = new Uint8Array(11);
+  bytes[0] = 0;
+  bytes[1] = 9;
+  bytes[2] = ZIGA_CMD.CMD_MOVE;
+  writeRoomHeaderBytes(bytes, 3, session);
+  bytes[7] = fc & 0xff;
+  bytes[8] = fr & 0xff;
+  bytes[9] = tc & 0xff;
+  bytes[10] = tr & 0xff;
   return {
-    isBinary: false,
-    text: JSON.stringify(root),
+    isBinary: true,
+    base64: Buffer.from(bytes).toString('base64'),
   };
 }
 
 /**
  * Encodes a Vietnamese chat string into a live WebSocket payload matching the captured
- * outgoing chat template (or standard Ziga binary CMD_CHAT_OUT_17=23 packet by default).
+ * outgoing chat template or direct Ziga binary/text wire format with live roomId/header.
  */
 export function encodeOutgoingChatPacket(
   messageText: string,
-  template: CapturedChatTemplate | null
+  template: CapturedChatTemplate | null,
+  session?: ZigaSessionContext | null
 ): EncodedWsPayload | null {
   const clean = messageText.trim();
   if (!clean) return null;
 
+  if (!template) {
+    const mode = session?.transportMode ?? 'binary';
+    if (mode === 'socketio') {
+      const obj: Record<string, unknown> = { message: clean };
+      if (session?.roomId !== null && session?.roomId !== undefined) obj.roomId = session.roomId;
+      return {
+        isBinary: false,
+        text: `${session?.socketioPrefix || '42'}${JSON.stringify(['chat', obj])}`,
+      };
+    }
+    if (mode === 'json') {
+      const obj: Record<string, unknown> = { event: 'chat', message: clean };
+      if (session?.roomId !== null && session?.roomId !== undefined) obj.roomId = session.roomId;
+      return {
+        isBinary: false,
+        text: JSON.stringify(obj),
+      };
+    }
+  }
+
   if (!template || template.kind === 'binary') {
     const textBytes = Buffer.from(clean, 'utf8');
-    const prefix =
-      template && template.kind === 'binary'
-        ? template.prefixBytes
-        : new Uint8Array([ZIGA_CMD.CMD_CHAT_OUT_17, 0, 0, 0, 0]);
+    let prefix: Uint8Array;
+    if (template && template.kind === 'binary') {
+      prefix = new Uint8Array(template.prefixBytes);
+      if (prefix.length >= 5 && session?.binaryRoomHeader) {
+        prefix.set(session.binaryRoomHeader, 1);
+      }
+    } else {
+      prefix = new Uint8Array([ZIGA_CMD.CMD_CHAT_OUT_17, 0, 0, 0, 0]);
+      writeRoomHeaderBytes(prefix, 1, session);
+    }
+
     const suffix = template && template.kind === 'binary' ? template.suffixBytes : new Uint8Array(0);
     const hasFrameLen = template && template.kind === 'binary' ? template.hasFrameLengthPrefix : true;
     const hasTextLen = template && template.kind === 'binary' ? template.hasTextLengthPrefix : true;
@@ -738,6 +964,9 @@ export function encodeOutgoingChatPacket(
       };
     }
     const obj = { ...template.sampleObj, [template.textKey]: clean };
+    if (session?.roomId !== null && session?.roomId !== undefined && 'roomId' in obj) {
+      obj.roomId = session.roomId;
+    }
     return {
       isBinary: false,
       text: `${template.prefix}${JSON.stringify([template.eventName, obj])}`,
@@ -745,6 +974,9 @@ export function encodeOutgoingChatPacket(
   }
 
   const obj = { ...template.sampleObj, [template.textKey]: clean };
+  if (session?.roomId !== null && session?.roomId !== undefined && 'roomId' in obj) {
+    obj.roomId = session.roomId;
+  }
   const root = template.wrapperKey
     ? { ...template.rootSample, [template.wrapperKey]: obj }
     : obj;
@@ -755,7 +987,188 @@ export function encodeOutgoingChatPacket(
 }
 
 /**
- * Decode Socket.IO / Engine.IO / JSON text frames including auto side, spectator & game result.
+ * Extracts comprehensive room, player identity, seat list, side, spectator & game result fields
+ * from any JSON/Socket.IO payload object.
+ */
+function extractMetaFromObject(data: Record<string, unknown>) {
+  const fen = typeof data.fen === 'string' ? data.fen : undefined;
+  const sideStr = String(
+    data.side ?? data.color ?? data.myColor ?? data.mySide ?? data.playerSide ?? ''
+  ).toLowerCase();
+  const roleStr = String(data.role ?? data.seatRole ?? data.userRole ?? '').toLowerCase();
+
+  const roomId = idField(data, ['roomId', 'room_id', 'rid', 'matchId', 'gameId', 'room']);
+  const tableId = idField(data, ['tableId', 'table_id', 'tid', 'boardId', 'table']);
+  const sessionId = idField(data, ['sessionId', 'session_id', 'session', 'token']);
+
+  const meObj =
+    (data.me && typeof data.me === 'object' ? (data.me as Record<string, unknown>) : null) ??
+    (data.user && typeof data.user === 'object' ? (data.user as Record<string, unknown>) : null) ??
+    (data.profile && typeof data.profile === 'object'
+      ? (data.profile as Record<string, unknown>)
+      : null);
+
+  const myUserId =
+    strField(data, ['myUserId', 'selfId', 'userId', 'uid', 'accountId', 'playerId']) ??
+    (meObj ? strField(meObj, ['id', 'uid', 'userId', 'accountId']) : undefined);
+  const myUsername =
+    strField(data, ['myUsername', 'myName', 'username', 'userName', 'displayName', 'nickname', 'account']) ??
+    (meObj ? strField(meObj, ['username', 'userName', 'name', 'displayName', 'nickname']) : undefined);
+
+  const redObj =
+    (data.redPlayer && typeof data.redPlayer === 'object'
+      ? (data.redPlayer as Record<string, unknown>)
+      : null) ??
+    (data.red && typeof data.red === 'object' ? (data.red as Record<string, unknown>) : null) ??
+    (data.firstPlayer && typeof data.firstPlayer === 'object'
+      ? (data.firstPlayer as Record<string, unknown>)
+      : null);
+
+  const blackObj =
+    (data.blackPlayer && typeof data.blackPlayer === 'object'
+      ? (data.blackPlayer as Record<string, unknown>)
+      : null) ??
+    (data.black && typeof data.black === 'object' ? (data.black as Record<string, unknown>) : null) ??
+    (data.secondPlayer && typeof data.secondPlayer === 'object'
+      ? (data.secondPlayer as Record<string, unknown>)
+      : null);
+
+  let redUserId =
+    strField(data, ['redUserId', 'redId', 'firstPlayerId', 'hostId']) ??
+    (redObj ? strField(redObj, ['id', 'uid', 'userId', 'playerId']) : undefined);
+  let redUsername =
+    strField(data, ['redUsername', 'redName', 'firstPlayerName']) ??
+    (redObj ? strField(redObj, ['username', 'userName', 'name', 'displayName', 'nickname']) : undefined);
+
+  let blackUserId =
+    strField(data, ['blackUserId', 'blackId', 'secondPlayerId', 'guestId']) ??
+    (blackObj ? strField(blackObj, ['id', 'uid', 'userId', 'playerId']) : undefined);
+  let blackUsername =
+    strField(data, ['blackUsername', 'blackName', 'secondPlayerName']) ??
+    (blackObj ? strField(blackObj, ['username', 'userName', 'name', 'displayName', 'nickname']) : undefined);
+
+  // Extract seats/players arrays (common in room/match start frames)
+  const seats: SeatIdentityInfo[] = [];
+  const rawList = data.players ?? data.seats ?? data.users ?? data.members;
+  if (Array.isArray(rawList)) {
+    rawList.forEach((item, idx) => {
+      if (!item || typeof item !== 'object') return;
+      const obj = item as Record<string, unknown>;
+      const uid = strField(obj, ['id', 'uid', 'userId', 'playerId', 'accountId']);
+      const uname = strField(obj, ['username', 'userName', 'name', 'displayName', 'nickname']);
+      const sStr = String(obj.side ?? obj.color ?? obj.team ?? '').toLowerCase();
+      const seatIdx =
+        numField(obj, ['seat', 'seatIndex', 'seatId', 'index', 'pos']) ?? idx;
+
+      let isRed: boolean | undefined;
+      if (typeof obj.isRed === 'boolean') isRed = obj.isRed;
+      else if (typeof obj.isFirst === 'boolean') isRed = obj.isFirst;
+      else if (sStr === 'red' || sStr === 'w' || sStr === 'r' || sStr === '0') isRed = true;
+      else if (sStr === 'black' || sStr === 'b' || sStr === '1') isRed = false;
+      else if (rawList.length === 2 && (seatIdx === 0 || seatIdx === 1)) isRed = seatIdx === 0;
+
+      seats.push({ userId: uid, username: uname, isRed, seatIndex: seatIdx });
+      if (isRed === true) {
+        if (!redUserId && uid) redUserId = uid;
+        if (!redUsername && uname) redUsername = uname;
+      } else if (isRed === false) {
+        if (!blackUserId && uid) blackUserId = uid;
+        if (!blackUsername && uname) blackUsername = uname;
+      }
+    });
+  }
+
+  let parsedRedBottom: boolean | undefined =
+    typeof data.redBottom === 'boolean'
+      ? data.redBottom
+      : typeof data.isRed === 'boolean'
+      ? data.isRed
+      : sideStr === 'red' || sideStr === 'w' || sideStr === 'r' || sideStr === '0'
+      ? true
+      : sideStr === 'black' || sideStr === 'b' || sideStr === '1'
+      ? false
+      : undefined;
+
+  if (parsedRedBottom === undefined && (myUserId || myUsername)) {
+    const lowName = myUsername?.toLowerCase();
+    if (
+      (myUserId && redUserId && myUserId === redUserId) ||
+      (lowName && redUsername && lowName === redUsername.toLowerCase())
+    ) {
+      parsedRedBottom = true;
+    } else if (
+      (myUserId && blackUserId && myUserId === blackUserId) ||
+      (lowName && blackUsername && lowName === blackUsername.toLowerCase())
+    ) {
+      parsedRedBottom = false;
+    }
+  }
+
+  let isSpectator: boolean | undefined =
+    typeof data.isSpectator === 'boolean'
+      ? data.isSpectator
+      : typeof data.spectator === 'boolean'
+      ? data.spectator
+      : typeof data.watching === 'boolean'
+      ? data.watching
+      : roleStr.includes('spectator') || roleStr.includes('watch') || roleStr.includes('viewer')
+      ? true
+      : typeof data.mySeat === 'number' && data.mySeat < 0
+      ? true
+      : undefined;
+
+  if (isSpectator === undefined && (myUserId || myUsername) && (redUserId || redUsername) && (blackUserId || blackUsername)) {
+    const lowName = myUsername?.toLowerCase();
+    const matchesRed =
+      (myUserId && redUserId && myUserId === redUserId) ||
+      (lowName && redUsername && lowName === redUsername.toLowerCase());
+    const matchesBlack =
+      (myUserId && blackUserId && myUserId === blackUserId) ||
+      (lowName && blackUsername && lowName === blackUsername.toLowerCase());
+    if (!matchesRed && !matchesBlack) {
+      isSpectator = true;
+    }
+  }
+
+  const turnStr = String(data.turn ?? data.currentTurn ?? '').toLowerCase();
+  const parsedTurn: 'w' | 'b' | undefined =
+    turnStr === 'b' || turnStr === 'black' || turnStr === '1'
+      ? 'b'
+      : turnStr === 'w' || turnStr === 'r' || turnStr === 'red' || turnStr === '0'
+      ? 'w'
+      : undefined;
+
+  const resultStr = String(data.result ?? data.outcome ?? '').toLowerCase();
+  const gameResult: GameResultKind | undefined =
+    resultStr === 'win' || resultStr === 'victory'
+      ? 'win'
+      : resultStr === 'loss' || resultStr === 'lose' || resultStr === 'defeat'
+      ? 'loss'
+      : resultStr === 'draw' || resultStr === 'tie'
+      ? 'draw'
+      : undefined;
+
+  return {
+    fen,
+    redBottom: parsedRedBottom,
+    turn: parsedTurn,
+    isSpectator,
+    myUserId,
+    myUsername,
+    redUserId,
+    redUsername,
+    blackUserId,
+    blackUsername,
+    seats: seats.length > 0 ? seats : undefined,
+    roomId,
+    tableId,
+    sessionId,
+    gameResult,
+  };
+}
+
+/**
+ * Decode Socket.IO / Engine.IO / JSON text frames including auto side, roomId, spectator & game result.
  */
 export function decodeSocketIoTextFrame(
   direction: 'IN' | 'OUT',
@@ -766,7 +1179,6 @@ export function decodeSocketIoTextFrame(
   const trimmed = rawText.trim();
   if (!trimmed) return null;
 
-  // Engine.IO ping/pong
   if (trimmed === '2' || trimmed === '3') {
     return {
       kind: 'signal',
@@ -801,9 +1213,9 @@ export function decodeSocketIoTextFrame(
   } else if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
     try {
       const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-      eventName = String(parsed.event ?? parsed.type ?? parsed.cmd ?? '').toLowerCase();
+      eventName = String(parsed.event ?? parsed.type ?? parsed.cmd ?? parsed.action ?? '').toLowerCase();
       data = (parsed.data && typeof parsed.data === 'object'
-        ? (parsed.data as Record<string, unknown>)
+        ? { ...parsed, ...(parsed.data as Record<string, unknown>) }
         : parsed) as Record<string, unknown>;
     } catch {
       return null;
@@ -814,7 +1226,6 @@ export function decodeSocketIoTextFrame(
 
   if (!data) return null;
 
-  // Chat signals
   if (eventName.includes('chat') || eventName.includes('message')) {
     return {
       kind: 'signal',
@@ -849,11 +1260,11 @@ export function decodeSocketIoTextFrame(
         uciMove: clean,
         rawPayloadLen: trimmed.length,
         remainSeconds: typeof data.remainSeconds === 'number' ? data.remainSeconds : -1,
+        roomId: idField(data, ['roomId', 'room_id', 'tableId']),
       };
     }
   }
 
-  // Numeric coordinate fields
   const fc = numField(data, ['fromCol', 'fromX', 'x1', 'fx', 'startX']);
   const fr = numField(data, ['fromRow', 'fromY', 'y1', 'fy', 'startY']);
   const tc = numField(data, ['toCol', 'toX', 'x2', 'tx', 'endX']);
@@ -871,74 +1282,13 @@ export function decodeSocketIoTextFrame(
         uciMove,
         rawPayloadLen: trimmed.length,
         remainSeconds: typeof data.remainSeconds === 'number' ? data.remainSeconds : -1,
+        roomId: idField(data, ['roomId', 'room_id', 'tableId']),
       };
     }
   }
 
-  // 2. Match lifecycle / user info / spectator / board sync signals
-  const fen = typeof data.fen === 'string' ? data.fen : undefined;
-  const sideStr = String(data.side ?? data.color ?? data.myColor ?? data.mySide ?? '').toLowerCase();
-  const roleStr = String(data.role ?? data.seatRole ?? data.status ?? '').toLowerCase();
-
-  const myUserId = strField(data, ['myUserId', 'userId', 'uid', 'selfId', 'playerId']);
-  const redUserId = strField(data, ['redUserId', 'redId', 'firstPlayerId', 'hostId']);
-  const blackUserId = strField(data, ['blackUserId', 'blackId', 'secondPlayerId', 'guestId']);
-
-  let parsedRedBottom: boolean | undefined =
-    typeof data.redBottom === 'boolean'
-      ? data.redBottom
-      : sideStr === 'red' || sideStr === 'w' || sideStr === 'r' || sideStr === '0'
-      ? true
-      : sideStr === 'black' || sideStr === 'b' || sideStr === '1'
-      ? false
-      : undefined;
-
-  if (parsedRedBottom === undefined && myUserId) {
-    if (redUserId && myUserId === redUserId) parsedRedBottom = true;
-    else if (blackUserId && myUserId === blackUserId) parsedRedBottom = false;
-  }
-
-  let isSpectator: boolean | undefined =
-    typeof data.isSpectator === 'boolean'
-      ? data.isSpectator
-      : typeof data.spectator === 'boolean'
-      ? data.spectator
-      : typeof data.watching === 'boolean'
-      ? data.watching
-      : roleStr.includes('spectator') || roleStr.includes('watch') || roleStr.includes('viewer')
-      ? true
-      : typeof data.mySeat === 'number' && data.mySeat < 0
-      ? true
-      : undefined;
-
-  if (
-    isSpectator === undefined &&
-    myUserId &&
-    redUserId &&
-    blackUserId &&
-    myUserId !== redUserId &&
-    myUserId !== blackUserId
-  ) {
-    isSpectator = true;
-  }
-
-  const turnStr = String(data.turn ?? '').toLowerCase();
-  const parsedTurn: 'w' | 'b' | undefined =
-    turnStr === 'b' || turnStr === 'black'
-      ? 'b'
-      : turnStr === 'w' || turnStr === 'r' || turnStr === 'red'
-      ? 'w'
-      : undefined;
-
-  const resultStr = String(data.result ?? data.outcome ?? '').toLowerCase();
-  const gameResult: GameResultKind | undefined =
-    resultStr === 'win' || resultStr === 'victory'
-      ? 'win'
-      : resultStr === 'loss' || resultStr === 'lose' || resultStr === 'defeat'
-      ? 'loss'
-      : resultStr === 'draw' || resultStr === 'tie'
-      ? 'draw'
-      : undefined;
+  // 2. Match lifecycle / login / profile / room / board sync signals
+  const meta = extractMetaFromObject(data);
 
   if (
     eventName.includes('end') ||
@@ -955,15 +1305,17 @@ export function decodeSocketIoTextFrame(
       byte8: 0,
       rawPayloadLen: trimmed.length,
       rawHex: '',
-      gameResult,
+      ...meta,
     };
   }
 
   if (
+    eventName.includes('login') ||
     eventName.includes('user_info') ||
     eventName.includes('userinfo') ||
     eventName.includes('profile') ||
-    eventName.includes('auth')
+    eventName.includes('auth') ||
+    eventName === 'me'
   ) {
     return {
       kind: 'signal',
@@ -974,16 +1326,14 @@ export function decodeSocketIoTextFrame(
       byte8: 0,
       rawPayloadLen: trimmed.length,
       rawHex: '',
-      redBottom: parsedRedBottom,
-      isSpectator,
-      myUserId,
-      redUserId,
-      blackUserId,
+      ...meta,
     };
   }
 
   if (
     eventName.includes('start') ||
+    eventName.includes('new_game') ||
+    eventName.includes('newgame') ||
     eventName.includes('new_match') ||
     eventName.includes('match_info')
   ) {
@@ -996,41 +1346,33 @@ export function decodeSocketIoTextFrame(
       byte8: 0,
       rawPayloadLen: trimmed.length,
       rawHex: '',
-      fen,
-      redBottom: parsedRedBottom,
-      turn: parsedTurn,
-      isSpectator,
-      myUserId,
-      redUserId,
-      blackUserId,
+      ...meta,
     };
   }
 
   if (
-    fen ||
-    parsedRedBottom !== undefined ||
-    isSpectator !== undefined ||
+    meta.fen ||
+    meta.redBottom !== undefined ||
+    meta.isSpectator !== undefined ||
+    meta.seats !== undefined ||
+    meta.roomId !== undefined ||
     eventName.includes('state') ||
     eventName.includes('sync') ||
     eventName.includes('board') ||
-    eventName.includes('room')
+    eventName.includes('room') ||
+    eventName.includes('table') ||
+    eventName.includes('seat')
   ) {
     return {
       kind: 'signal',
       direction,
       commandByte: ZIGA_CMD.CMD_GAME_STATE_24,
-      signalType: 'GAME_START_OR_STATE',
+      signalType: eventName.includes('room') || eventName.includes('table') ? 'ROOM_SYNC' : 'GAME_START_OR_STATE',
       byte7: 0,
       byte8: 0,
       rawPayloadLen: trimmed.length,
       rawHex: '',
-      fen,
-      redBottom: parsedRedBottom,
-      turn: parsedTurn,
-      isSpectator,
-      myUserId,
-      redUserId,
-      blackUserId,
+      ...meta,
     };
   }
 
@@ -1050,6 +1392,15 @@ function strField(obj: Record<string, unknown>, keys: string[]): string | undefi
     const v = obj[k];
     if (typeof v === 'string' && v.trim()) return v.trim();
     if (typeof v === 'number' && Number.isFinite(v)) return String(v);
+  }
+  return undefined;
+}
+
+function idField(obj: Record<string, unknown>, keys: string[]): string | number | undefined {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === 'number' && Number.isFinite(v)) return v;
+    if (typeof v === 'string' && v.trim()) return v.trim();
   }
   return undefined;
 }

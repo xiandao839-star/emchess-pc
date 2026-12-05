@@ -51,6 +51,7 @@ describe('Stealth Pro Compliance & Cross-Check Audit', () => {
       'utf8'
     );
     expect(preloadContent).toContain('originalSend.call(target.ws, payload)');
+    expect(preloadContent).toContain('MutationObserver');
   });
 
   it('Rule 2: Zero Tech Leak — ZERO forbidden technical strings anywhere in src/renderer/', () => {
@@ -79,13 +80,96 @@ describe('Stealth Pro Compliance & Cross-Check Audit', () => {
       }
     }
 
+    const html = fs.readFileSync(path.join(ROOT_DIR, 'src', 'renderer', 'index.html'), 'utf8');
+    expect(html).toContain('id="num-threads"');
+    expect(html).toContain('id="sel-hash"');
+    expect(html).toContain('id="debug-drawer" class="debug-drawer hidden"');
+
     const rendererTs = fs.readFileSync(path.join(ROOT_DIR, 'src', 'renderer', 'renderer.ts'), 'utf8');
-    expect(rendererTs).toContain("https://zigavn.com/");
+    expect(rendererTs).toContain('https://zigavn.com/');
+  });
+
+  it('includes network-level ad blocking rules in main.ts', () => {
+    const mainTs = fs.readFileSync(path.join(ROOT_DIR, 'src', 'main', 'main.ts'), 'utf8');
+    expect(mainTs).toContain('googlesyndication.com');
+    expect(mainTs).toContain('doubleclick.net');
+    expect(mainTs).toContain('googleadservices.com');
+    expect(mainTs).toContain('onBeforeRequest');
   });
 });
 
-describe('Native WebSocket Move/Chat Packet Capture, Encoding & Auto Side/Spectator', () => {
-  it('captures binary CMD_MOVE=28 template, increments sequence, and round-trips encoded move', () => {
+describe('Native WebSocket Move/Chat Direct Encoding & Auto Side/Reset Fixes', () => {
+  it('encodes Move 1 directly with live 4-byte binary roomId header (ZERO bait move needed)', () => {
+    const store = new MatchStore();
+    const bridge = new SocketIoWebViewBridge(store);
+
+    // Incoming ROOM_SYNC binary packet carrying 4-byte room header [0x00, 0x01, 0xA2, 0xB3]
+    const roomSync = new Uint8Array([0, 7, ZIGA_CMD.CMD_ROOM_SYNC_1B, 0x00, 0x01, 0xa2, 0xb3, 0, 0]);
+    bridge.handleWebViewFrame({
+      direction: 'IN',
+      url: 'wss://game',
+      transport: 'websocket',
+      isBinary: true,
+      base64: Buffer.from(roomSync).toString('base64'),
+      timestamp: 1000,
+    });
+
+    // No prior outgoing move template captured!
+    expect(bridge.hasCapturedMoveTemplate()).toBe(false);
+    expect(bridge.getSessionContext().roomId).toBe(0x0001a2b3);
+
+    const directMove = bridge.buildMovePayload('h2e2');
+    expect(directMove).not.toBeNull();
+    expect(directMove!.isBinary).toBe(true);
+
+    const outBytes = Buffer.from(directMove!.base64!, 'base64');
+    expect(outBytes.length).toBe(11);
+    expect(outBytes[0]).toBe(0);
+    expect(outBytes[1]).toBe(9);
+    expect(outBytes[2]).toBe(ZIGA_CMD.CMD_MOVE);
+    // Exact 4-byte room header preserved
+    expect(Array.from(outBytes.slice(3, 7))).toEqual([0x00, 0x01, 0xa2, 0xb3]);
+    expect(Array.from(outBytes.slice(7, 11))).toEqual([7, 2, 4, 2]);
+  });
+
+  it('resets board & switches cleanly from Black (old game) to Red (new game) via seat matching or binary 0x2C', () => {
+    const store = new MatchStore();
+    const bridge = new SocketIoWebViewBridge(store);
+    bridge.setPageUserIdentity('u100', 'HeroVN');
+
+    // Old game ended while holding Black on a non-startpos FEN
+    store.dispatch({
+      type: 'BoardSync',
+      redBottom: false,
+      syncedFen: '4k4/5R3/9/9/9/9/9/9/9/3K1R3 b - - 0 40',
+      turn: 'b',
+      resetHistory: true,
+    });
+    store.dispatch({ type: 'GameEnded' });
+    expect(store.getState().redBottom).toBe(false);
+    expect(store.getState().matchActive).toBe(false);
+
+    // New game starts with logged-in user seated as Red in players array
+    bridge.handleWebViewFrame({
+      direction: 'IN',
+      url: 'ws://game',
+      transport: 'socketio',
+      isBinary: false,
+      text: '42["new_game",{"roomId":555,"players":[{"id":"u100","username":"HeroVN","side":"red"},{"id":"u200","username":"Rival","side":"black"}]}]',
+      timestamp: 5000,
+    });
+
+    const st = store.getState();
+    expect(st.currentFen).toBe(STARTPOS_FEN);
+    expect(st.moveHistory).toEqual([]);
+    expect(st.redBottom).toBe(true);
+    expect(st.myColor).toBe('w');
+    expect(st.isSpectator).toBe(false);
+    expect(st.phase).toBe('PLAYING_OUR_TURN');
+    expect(store.canBotSearchOrMove()).toBe(true);
+  });
+
+  it('captures binary CMD_MOVE=28 template preserving 4-byte room header', () => {
     const sample = new Uint8Array([0, 9, ZIGA_CMD.CMD_MOVE, 0x05, 0x11, 0x22, 0x33, 7, 2, 4, 2]);
     const tpl = captureBinaryMoveTemplate(sample);
     expect(tpl).not.toBeNull();
@@ -95,8 +179,7 @@ describe('Native WebSocket Move/Chat Packet Capture, Encoding & Auto Side/Specta
     expect(encoded!.isBinary).toBe(true);
 
     const outBytes = Buffer.from(encoded!.base64!, 'base64');
-    expect(outBytes[3]).toBe(0x06); // sequence incremented
-    expect(outBytes[4]).toBe(0x11); // header preserved
+    expect(Array.from(outBytes.slice(3, 7))).toEqual([0x05, 0x11, 0x22, 0x33]);
     const decoded = decodeBinaryZigaFrame('OUT', outBytes, true, false);
     expect(decoded?.kind).toBe('move');
     if (decoded?.kind === 'move') {
@@ -147,7 +230,6 @@ describe('Native WebSocket Move/Chat Packet Capture, Encoding & Auto Side/Specta
     const store = new MatchStore();
     const bridge = new SocketIoWebViewBridge(store);
 
-    // Spectator USER_INFO + MATCH_STARTED
     bridge.handleWebViewFrame({
       direction: 'IN',
       url: 'ws://game',
@@ -159,7 +241,6 @@ describe('Native WebSocket Move/Chat Packet Capture, Encoding & Auto Side/Specta
     expect(store.getState().isSpectator).toBe(true);
     expect(store.canBotSearchOrMove()).toBe(false);
 
-    // Player as Black via MATCH_STARTED
     bridge.handleWebViewFrame({
       direction: 'IN',
       url: 'ws://game',
@@ -235,7 +316,7 @@ describe('Anti-AI Humanizer & Combinatorial AutoChatGenerator', () => {
         {
           rank: 2,
           bestMove: 'c2d4',
-          score: { isMate: false, score: 20 }, // 20cp delta <= 45cp
+          score: { isMate: false, score: 20 },
           depth: 18,
           pvMoves: ['c2d4', 'c9e7'],
           nps: 300000,
@@ -267,7 +348,6 @@ describe('Anti-AI Humanizer & Combinatorial AutoChatGenerator', () => {
     expect(pickNatural.wasHumanized).toBe(true);
     expect(pickNatural.chosenMove).toBe('c2d4');
 
-    // Mate sequence must NEVER be weakened
     const mateAnalysis: AnalysisResult = {
       ...analysis,
       pvList: [
@@ -310,10 +390,8 @@ describe('Anti-AI Humanizer & Combinatorial AutoChatGenerator', () => {
 
     const first = gen.maybeGenerate('BIG_CAPTURE', 'medium', { nowMs: 10000, force: true });
     expect(first).not.toBeNull();
-    // Suppressed during 18s cooldown for medium
     const blocked = gen.maybeGenerate('OPP_BLUNDER', 'medium', { nowMs: 15000, rng: () => 0.01 });
     expect(blocked).toBeNull();
-    // Allowed after cooldown expires
     const allowed = gen.maybeGenerate('OPP_BLUNDER', 'medium', { nowMs: 30000, rng: () => 0.01 });
     expect(allowed).not.toBeNull();
   });
