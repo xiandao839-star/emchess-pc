@@ -71,6 +71,17 @@ ipcRenderer.on('webview-ws:inject-send', (_ev, msg: InjectPayload) => {
   );
 });
 
+ipcRenderer.on('webview-ws:reset-session', () => {
+  window.postMessage(
+    {
+      __emNonce: SESSION_NONCE,
+      __dir: 'to-page',
+      kind: 'reset-session',
+    },
+    '*'
+  );
+});
+
 // Block DevTools / view-source / inspect shortcuts inside guest page
 window.addEventListener(
   'keydown',
@@ -221,6 +232,20 @@ const injectScript = `
 
   window.addEventListener('message', function (ev) {
     if (ev.source !== window || !ev.data || ev.data.__emNonce !== NONCE || ev.data.__dir !== 'to-page') {
+      return;
+    }
+    if (ev.data.kind === 'reset-session') {
+      try {
+        for (let i = liveSockets.length - 1; i >= 0; i--) {
+          const entry = liveSockets[i];
+          if (entry && entry.ws && entry.ws.readyState <= NativeWebSocket.OPEN) {
+            try { entry.ws.close(); } catch (e) {}
+          }
+        }
+        liveSockets.length = 0;
+      } catch (e) {}
+      try { window.localStorage && window.localStorage.clear(); } catch (e) {}
+      try { window.sessionStorage && window.sessionStorage.clear(); } catch (e) {}
       return;
     }
     if (ev.data.kind !== 'inject-send') return;

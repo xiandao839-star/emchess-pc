@@ -489,9 +489,44 @@ const TRIGGER_PROB_BY_INTENSITY: Record<ChatIntensity, Record<ChatEventKind, num
   },
 };
 
+export type CustomChatMilestone = 'AFTER_MOVE_4' | 'MIDGAME' | 'GAME_END';
+
+export const CUSTOM_CHAT_MILESTONE_PLY = {
+  AFTER_MOVE_4: 8, // After 4 full moves (8 plies)
+  MIDGAME: 20, // Middle game (10 full moves = 20 plies)
+} as const;
+
+export function parseCustomChatPresets(rawText: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const rawLine of rawText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || seen.has(line)) continue;
+    seen.add(line);
+    out.push(line);
+  }
+  return out;
+}
+
+export function detectCustomChatMilestoneForPly(ply: number): CustomChatMilestone | null {
+  if (ply >= CUSTOM_CHAT_MILESTONE_PLY.MIDGAME) return 'MIDGAME';
+  if (ply >= CUSTOM_CHAT_MILESTONE_PLY.AFTER_MOVE_4) return 'AFTER_MOVE_4';
+  return null;
+}
+
 function pickRandom<T>(arr: readonly T[], rng: () => number): T {
   const idx = Math.floor(rng() * arr.length) % arr.length;
   return arr[idx];
+}
+
+function shuffleInPlace<T>(arr: T[], rng: () => number): T[] {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1)) % (i + 1);
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+  return arr;
 }
 
 export class AutoChatGenerator {
@@ -501,9 +536,48 @@ export class AutoChatGenerator {
   private slowReminderSentForTurn = false;
   private openingSentForMatch = false;
 
+  private customPresets: string[] = [];
+  private customBag: string[] = [];
+  private lastCustomMessage: string | null = null;
+  private customCooldownMs: number | null = null;
+  private readonly sentMilestonesInMatch = new Set<CustomChatMilestone>();
+
+  public setCustomPresets(presets: string[] | string): void {
+    const next = Array.isArray(presets)
+      ? parseCustomChatPresets(presets.join('\n'))
+      : parseCustomChatPresets(presets);
+    const same =
+      next.length === this.customPresets.length &&
+      next.every((line, idx) => line === this.customPresets[idx]);
+    if (same) return;
+    this.customPresets = next;
+    this.customBag = [];
+  }
+
+  public getCustomPresets(): string[] {
+    return [...this.customPresets];
+  }
+
+  public hasCustomPresets(): boolean {
+    return this.customPresets.length > 0;
+  }
+
+  public setCustomCooldownMs(ms: number | null): void {
+    if (ms === null || !Number.isFinite(ms)) {
+      this.customCooldownMs = null;
+      return;
+    }
+    this.customCooldownMs = Math.max(1000, Math.min(300_000, Math.round(ms)));
+  }
+
+  public getEffectiveCooldownMs(intensity: ChatIntensity): number {
+    return this.customCooldownMs ?? COOLDOWN_BY_INTENSITY_MS[intensity];
+  }
+
   public resetForNewMatch(): void {
     this.slowReminderSentForTurn = false;
     this.openingSentForMatch = false;
+    this.sentMilestonesInMatch.clear();
   }
 
   public onTurnChanged(): void {
@@ -524,7 +598,73 @@ export class AutoChatGenerator {
   }
 
   public isCoolingDown(intensity: ChatIntensity, nowMs = Date.now()): boolean {
-    return nowMs - this.lastChatAtMs < COOLDOWN_BY_INTENSITY_MS[intensity];
+    return nowMs - this.lastChatAtMs < this.getEffectiveCooldownMs(intensity);
+  }
+
+  /**
+   * Picks a random message from customPresets without repeating until the full set is exhausted,
+   * and avoids back-to-back repeats across reshuffle boundaries.
+   */
+  public pickNextCustomPreset(rng: () => number = Math.random): string | null {
+    if (this.customPresets.length === 0) return null;
+    if (this.customPresets.length === 1) {
+      this.lastCustomMessage = this.customPresets[0];
+      return this.customPresets[0];
+    }
+
+    if (this.customBag.length === 0) {
+      this.customBag = shuffleInPlace([...this.customPresets], rng);
+      if (
+        this.lastCustomMessage !== null &&
+        this.customBag.length > 1 &&
+        this.customBag[this.customBag.length - 1] === this.lastCustomMessage
+      ) {
+        const tmp = this.customBag[0];
+        this.customBag[0] = this.customBag[this.customBag.length - 1];
+        this.customBag[this.customBag.length - 1] = tmp;
+      }
+    }
+
+    const picked = this.customBag.pop() ?? null;
+    if (picked !== null) {
+      this.lastCustomMessage = picked;
+    }
+    return picked;
+  }
+
+  /**
+   * Generates a non-repeating custom preset chat message for fixed match milestones:
+   *  - AFTER_MOVE_4 (ply >= 8)
+   *  - MIDGAME (ply >= 20)
+   *  - GAME_END
+   */
+  public maybeGenerateForMilestone(
+    milestone: CustomChatMilestone,
+    intensity: ChatIntensity,
+    options: {
+      force?: boolean;
+      nowMs?: number;
+      rng?: () => number;
+    } = {}
+  ): string | null {
+    if (this.customPresets.length === 0) return null;
+    const nowMs = options.nowMs ?? Date.now();
+    const rng = options.rng ?? Math.random;
+
+    if (!options.force && this.sentMilestonesInMatch.has(milestone)) {
+      return null;
+    }
+
+    if (!options.force && this.lastChatAtMs > 0 && this.isCoolingDown(intensity, nowMs)) {
+      return null;
+    }
+
+    const msg = this.pickNextCustomPreset(rng);
+    if (!msg) return null;
+
+    this.sentMilestonesInMatch.add(milestone);
+    this.lastChatAtMs = nowMs;
+    return msg;
   }
 
   /**

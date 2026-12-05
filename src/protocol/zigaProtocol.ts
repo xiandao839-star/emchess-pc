@@ -11,6 +11,7 @@
 
 export const ZIGA_CMD = {
   ZIGA_WS_PORT: 18090,
+  CMD_LOGIN_INFO_05: 5,
   CMD_CHAT_OUT_17: 23,
   CMD_CHAT_IN_18: 24,
   CMD_MATCH_START_1A: 26,
@@ -21,6 +22,9 @@ export const ZIGA_CMD = {
   CMD_READY_OUT_2B: 43,
   CMD_GAME_STATE_2C: 44,
   CMD_ROOM_SYNC_33: 51,
+  CMD_QUICK_JOIN_3B: 59,
+  CMD_ENTER_LOBBY_45: 69,
+  CMD_ACCOUNT_INFO_88: 136,
   CMD_MATCH_INIT_8A: 138,
   CMD_GAME_END_8A: 138,
   CMD_HEARTBEAT_A8: 168,
@@ -40,6 +44,7 @@ export type SignalType =
   | 'ROOM_SYNC'
   | 'GAME_START_OR_STATE'
   | 'USER_INFO'
+  | 'ACCOUNT_INFO'
   | 'STATE_PROBE'
   | 'CHAT_MSG_IN'
   | 'CHAT_MSG_OUT'
@@ -65,6 +70,7 @@ export interface ZigaSessionContext {
   socketioPrefix: string;
   myUserId: string | null;
   myUsername: string | null;
+  hearts: number | null;
 }
 
 export function createEmptySessionContext(): ZigaSessionContext {
@@ -78,6 +84,7 @@ export function createEmptySessionContext(): ZigaSessionContext {
     socketioPrefix: '42',
     myUserId: null,
     myUsername: null,
+    hearts: null,
   };
 }
 
@@ -122,6 +129,7 @@ export type ZigaEvent =
       sessionId?: string | number;
       binaryHeader?: Uint8Array;
       gameResult?: GameResultKind;
+      hearts?: number;
     };
 
 export interface EncodedWsPayload {
@@ -269,9 +277,88 @@ function tryExtractEmbeddedJson(payload: Uint8Array): Record<string, unknown> | 
   return null;
 }
 
+const HEART_TEXT_REGEX =
+  /(?:hearts?|heartCount|numHearts?|remain(?:ing)?Hearts?|soTim|tim|lives?|livesCount|remain(?:ing)?Turns?|freeTurns?|playTurns?|energy|stamina)["']?\s*[:=]\s*(\d{1,4})/i;
+
 /**
- * Decodes Ziga binary WebSocket frames, extracting 4-byte incrementing seqId
- * and accurate match-start (0x1A), init-sync (0x8A), opponent-joined (0xC6), and end (0xFD) opcodes.
+ * Extracts remaining play turns / hearts (Tim) from Ziga binary account/profile packets
+ * (`cmd=0x05`, `cmd=0x88`, `cmd=0x1B`), supporting embedded JSON, ASCII key=value markers,
+ * and compact binary integer formats without false positives on standard room-sync frames.
+ */
+function extractHeartsFromBinary(
+  cmd: number,
+  payload: Uint8Array,
+  cmdOffset: number,
+  embeddedHearts?: number
+): number | undefined {
+  if (embeddedHearts !== undefined) return embeddedHearts;
+
+  // Check UTF-8 / ASCII key-value markers inside binary payload
+  if (payload.length >= 10) {
+    const asText = Buffer.from(payload).toString('utf8');
+    const m = asText.match(HEART_TEXT_REGEX);
+    if (m) {
+      const parsed = parseInt(m[1], 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 9999) {
+        return parsed;
+      }
+    }
+  }
+
+  const bodyOffset = cmdOffset + 5;
+  if (bodyOffset >= payload.length) return undefined;
+  const body = payload.subarray(bodyOffset);
+
+  if (cmd === ZIGA_CMD.CMD_ACCOUNT_INFO_88) {
+    if (body.length === 1 && body[0] <= 99) {
+      return body[0];
+    }
+    if (body.length === 2) {
+      const u16 = (body[0] << 8) | body[1];
+      if (u16 <= 999) return u16;
+      if (body[1] <= 99) return body[1];
+    }
+    if (body.length === 4) {
+      const u32 =
+        (((body[0] << 24) >>> 0) | (body[1] << 16) | (body[2] << 8) | body[3]) >>> 0;
+      if (u32 <= 999) return u32;
+    }
+    if (body.length >= 5 && body.length <= 24) {
+      // Check trailing 4-byte BE small integer [00 00 00 NN] or leading 4-byte BE small integer
+      const tail = body.subarray(body.length - 4);
+      if (tail[0] === 0 && tail[1] === 0 && tail[2] === 0 && tail[3] <= 99) {
+        return tail[3];
+      }
+      if (body[0] === 0 && body[1] === 0 && body[2] === 0 && body[3] <= 99) {
+        return body[3];
+      }
+    }
+  }
+
+  if (cmd === ZIGA_CMD.CMD_LOGIN_INFO_05) {
+    if (body.length === 1 && body[0] <= 99) {
+      return body[0];
+    }
+    if (body.length === 4) {
+      const u32 =
+        (((body[0] << 24) >>> 0) | (body[1] << 16) | (body[2] << 8) | body[3]) >>> 0;
+      if (u32 <= 999) return u32;
+    }
+    if (body.length >= 5 && body.length <= 24) {
+      const tail = body.subarray(body.length - 4);
+      if (tail[0] === 0 && tail[1] === 0 && tail[2] === 0 && tail[3] <= 99) {
+        return tail[3];
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * Decodes Ziga binary WebSocket frames, extracting 4-byte incrementing seqId,
+ * hearts/turns (0x05/0x88/0x1B), and accurate match-start (0x1A), init-sync (0x8A),
+ * opponent-joined (0xC6), and end (0xFD) opcodes.
  */
 export function decodeBinaryZigaFrame(
   direction: 'IN' | 'OUT',
@@ -297,6 +384,25 @@ export function decodeBinaryZigaFrame(
   const embeddedMeta = embeddedObj ? extractMetaFromObject(embeddedObj) : null;
 
   switch (cmd) {
+    case ZIGA_CMD.CMD_LOGIN_INFO_05:
+    case ZIGA_CMD.CMD_ACCOUNT_INFO_88: {
+      const hearts = extractHeartsFromBinary(cmd, payload, cmdOffset, embeddedMeta?.hearts);
+      return {
+        kind: 'signal',
+        direction,
+        commandByte: cmd,
+        signalType: 'ACCOUNT_INFO',
+        byte7: payload.length > 7 ? payload[7] : 0,
+        byte8: payload.length > 8 ? payload[8] : 0,
+        rawPayloadLen: payload.length,
+        rawHex: toHexCompact(payload, 48),
+        seqId,
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        ...(hearts !== undefined ? { hearts } : {}),
+      };
+    }
+
     case ZIGA_CMD.CMD_CHAT_OUT_17:
       return {
         kind: 'signal',
@@ -356,7 +462,11 @@ export function decodeBinaryZigaFrame(
     }
 
     case ZIGA_CMD.CMD_ROOM_SYNC_1B:
-    case ZIGA_CMD.CMD_ROOM_SYNC_33:
+    case ZIGA_CMD.CMD_ROOM_SYNC_33: {
+      const hearts =
+        cmd === ZIGA_CMD.CMD_ROOM_SYNC_1B
+          ? extractHeartsFromBinary(cmd, payload, cmdOffset, embeddedMeta?.hearts)
+          : embeddedMeta?.hearts;
       return {
         kind: 'signal',
         direction,
@@ -369,7 +479,9 @@ export function decodeBinaryZigaFrame(
         seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
+        ...(hearts !== undefined ? { hearts } : {}),
       };
+    }
 
     case ZIGA_CMD.CMD_MOVE:
       return decodeBinaryMove(direction, payload, cmdOffset, redBottom, rotated180, seqId, binaryHeader);
@@ -1038,7 +1150,100 @@ export function encodeOutgoingChatPacket(
 }
 
 /**
- * Extracts comprehensive room, player identity, seat list, side, spectator & game result fields
+ * Exact binary packet for entering the lobby/channel (`cmd=0x45`):
+ * `00 06 45 00 00 00 00 13`
+ */
+export function encodeAutoFlowEnterLobbyPacket(): EncodedWsPayload {
+  const bytes = new Uint8Array([0x00, 0x06, ZIGA_CMD.CMD_ENTER_LOBBY_45, 0x00, 0x00, 0x00, 0x00, 0x13]);
+  return {
+    isBinary: true,
+    base64: Buffer.from(bytes).toString('base64'),
+  };
+}
+
+/**
+ * Exact binary packet for quick-joining a table (`cmd=0x3B`):
+ * `00 05 3B 00 00 00 00`
+ */
+export function encodeAutoFlowQuickJoinPacket(): EncodedWsPayload {
+  const bytes = new Uint8Array([0x00, 0x05, ZIGA_CMD.CMD_QUICK_JOIN_3B, 0x00, 0x00, 0x00, 0x00]);
+  return {
+    isBinary: true,
+    base64: Buffer.from(bytes).toString('base64'),
+  };
+}
+
+/**
+ * Exact binary packet for confirming ready state at table (`cmd=0x2B`):
+ * `00 06 2B 00 00 00 00 01`
+ */
+export function encodeAutoFlowReadyPacket(): EncodedWsPayload {
+  const bytes = new Uint8Array([0x00, 0x06, ZIGA_CMD.CMD_READY_OUT_2B, 0x00, 0x00, 0x00, 0x00, 0x01]);
+  return {
+    isBinary: true,
+    base64: Buffer.from(bytes).toString('base64'),
+  };
+}
+
+/**
+ * Binary keepalive heartbeat frame (`cmd=0xA8`) for headless sessions.
+ */
+export function encodeHeartbeatPacket(): EncodedWsPayload {
+  const bytes = new Uint8Array([0x00, 0x05, ZIGA_CMD.CMD_HEARTBEAT_A8, 0x00, 0x00, 0x00, 0x00]);
+  return {
+    isBinary: true,
+    base64: Buffer.from(bytes).toString('base64'),
+  };
+}
+
+const HEART_OBJ_KEYS = [
+  'hearts',
+  'heart',
+  'heartCount',
+  'numHeart',
+  'numHearts',
+  'remainingHearts',
+  'remainHearts',
+  'tim',
+  'soTim',
+  'lives',
+  'life',
+  'livesCount',
+  'remainTurns',
+  'remainingTurns',
+  'freeTurns',
+  'playTurns',
+  'turnsLeft',
+  'turnLeft',
+  'energy',
+  'stamina',
+];
+
+function extractHeartsFromObject(data: Record<string, unknown>): number | undefined {
+  const containers: Record<string, unknown>[] = [data];
+  for (const nestedKey of ['user', 'me', 'profile', 'account', 'wallet', 'info']) {
+    const val = data[nestedKey];
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      containers.push(val as Record<string, unknown>);
+    }
+  }
+  for (const obj of containers) {
+    for (const k of HEART_OBJ_KEYS) {
+      const raw = obj[k];
+      if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 9999) {
+        return raw;
+      }
+      if (typeof raw === 'string' && /^\d{1,4}$/.test(raw.trim())) {
+        const parsed = parseInt(raw.trim(), 10);
+        if (parsed >= 0 && parsed <= 9999) return parsed;
+      }
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extracts comprehensive room, player identity, seat list, side, spectator, hearts & game result fields
  * from any JSON/Socket.IO payload object.
  */
 function extractMetaFromObject(data: Record<string, unknown>) {
@@ -1051,6 +1256,7 @@ function extractMetaFromObject(data: Record<string, unknown>) {
   const roomId = idField(data, ['roomId', 'room_id', 'rid', 'matchId', 'gameId', 'room']);
   const tableId = idField(data, ['tableId', 'table_id', 'tid', 'boardId', 'table']);
   const sessionId = idField(data, ['sessionId', 'session_id', 'session', 'token']);
+  const hearts = extractHeartsFromObject(data);
 
   const meObj =
     (data.me && typeof data.me === 'object' ? (data.me as Record<string, unknown>) : null) ??
@@ -1215,6 +1421,7 @@ function extractMetaFromObject(data: Record<string, unknown>) {
     tableId,
     sessionId,
     gameResult,
+    hearts,
   };
 }
 
@@ -1365,14 +1572,16 @@ export function decodeSocketIoTextFrame(
     eventName.includes('user_info') ||
     eventName.includes('userinfo') ||
     eventName.includes('profile') ||
+    eventName.includes('account') ||
+    eventName.includes('heart') ||
     eventName.includes('auth') ||
     eventName === 'me'
   ) {
     return {
       kind: 'signal',
       direction,
-      commandByte: ZIGA_CMD.CMD_ROOM_SYNC_1B,
-      signalType: 'USER_INFO',
+      commandByte: meta.hearts !== undefined ? ZIGA_CMD.CMD_ACCOUNT_INFO_88 : ZIGA_CMD.CMD_ROOM_SYNC_1B,
+      signalType: eventName.includes('account') || eventName.includes('heart') ? 'ACCOUNT_INFO' : 'USER_INFO',
       byte7: 0,
       byte8: 0,
       rawPayloadLen: trimmed.length,
@@ -1407,6 +1616,7 @@ export function decodeSocketIoTextFrame(
     meta.isSpectator !== undefined ||
     meta.seats !== undefined ||
     meta.roomId !== undefined ||
+    meta.hearts !== undefined ||
     eventName.includes('state') ||
     eventName.includes('sync') ||
     eventName.includes('board') ||
@@ -1417,8 +1627,13 @@ export function decodeSocketIoTextFrame(
     return {
       kind: 'signal',
       direction,
-      commandByte: ZIGA_CMD.CMD_GAME_STATE_24,
-      signalType: eventName.includes('room') || eventName.includes('table') ? 'ROOM_SYNC' : 'GAME_START_OR_STATE',
+      commandByte: meta.hearts !== undefined ? ZIGA_CMD.CMD_ACCOUNT_INFO_88 : ZIGA_CMD.CMD_GAME_STATE_24,
+      signalType:
+        meta.hearts !== undefined && !meta.fen
+          ? 'ACCOUNT_INFO'
+          : eventName.includes('room') || eventName.includes('table')
+          ? 'ROOM_SYNC'
+          : 'GAME_START_OR_STATE',
       byte7: 0,
       byte8: 0,
       rawPayloadLen: trimmed.length,

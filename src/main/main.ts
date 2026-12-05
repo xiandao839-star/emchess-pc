@@ -13,9 +13,17 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
-import { AutoChatGenerator, ChatEventKind, ChatIntensity } from '../core/autoChatGenerator';
+import {
+  AutoChatGenerator,
+  ChatEventKind,
+  ChatIntensity,
+  CustomChatMilestone,
+  detectCustomChatMilestoneForPly,
+} from '../core/autoChatGenerator';
+import { AutoFlowController } from '../core/autoFlowController';
 import { CloudBookPrefetcher } from '../core/cloudBook';
 import { DebugRingBuffer, formatDebugFilename } from '../core/debugRingBuffer';
+import { SharedEnginePool } from '../core/enginePool';
 import {
   computeHumanChatDelayMs,
   computeHumanMoveDelayMs,
@@ -40,6 +48,10 @@ import {
   isSideInCheck,
 } from '../core/xiangqiRules';
 import {
+  HeadlessMultiSessionRunner,
+  HeadlessRuntimeSettings,
+} from '../protocol/headlessRunner';
+import {
   DebugFrameRecord,
   SocketIoWebViewBridge,
   WebViewFrameMessage,
@@ -47,6 +59,7 @@ import {
 import { GameResultKind } from '../protocol/zigaProtocol';
 
 const IS_PROD = app.isPackaged || process.env.EMCHESS_PROD === '1';
+const GAME_HOME_URL = 'https://zigavn.com/';
 
 if (IS_PROD) {
   const noop = () => undefined;
@@ -117,6 +130,11 @@ interface AppSettings extends DecisionSettings {
   autoMoveEnabled: boolean;
   autoChatEnabled: boolean;
   chatIntensity: ChatIntensity;
+  customChatPresetsText: string;
+  chatCooldownSec: number;
+  autoFlowEnabled: boolean;
+  autoResetSessionEnabled: boolean;
+  headlessSessionCount: number;
   autoAnalyzeOnTurn: boolean;
   threads: number;
   hashMb: number;
@@ -130,6 +148,11 @@ const settings: AppSettings = {
   autoMoveEnabled: true,
   autoChatEnabled: false,
   chatIntensity: 'medium',
+  customChatPresetsText: '',
+  chatCooldownSec: 20,
+  autoFlowEnabled: false,
+  autoResetSessionEnabled: false,
+  headlessSessionCount: 2,
   attackStyleEnabled: true,
   openingBookEnabled: true,
   cloudBookEnabled: true,
@@ -140,6 +163,41 @@ const settings: AppSettings = {
   enginePath: '',
   nnuePath: '',
 };
+
+function getHeadlessRuntimeSettings(): HeadlessRuntimeSettings {
+  return {
+    searchMode: settings.searchMode,
+    strengthProfile: settings.strengthProfile,
+    attackStyleEnabled: settings.attackStyleEnabled,
+    openingBookEnabled: settings.openingBookEnabled,
+    cloudBookEnabled: settings.cloudBookEnabled,
+    ponderEnabled: false,
+    autoMoveEnabled: settings.autoMoveEnabled,
+    autoChatEnabled: settings.autoChatEnabled,
+    chatIntensity: settings.chatIntensity,
+    customChatPresetsText: settings.customChatPresetsText,
+    chatCooldownSec: settings.chatCooldownSec,
+    autoFlowEnabled: settings.autoFlowEnabled,
+    autoResetSessionEnabled: settings.autoResetSessionEnabled,
+  };
+}
+
+const sharedEnginePool = new SharedEnginePool(() => engine, book, cloudBook);
+const headlessRunner = new HeadlessMultiSessionRunner(
+  sharedEnginePool,
+  getHeadlessRuntimeSettings()
+);
+let mainAutoFlow: AutoFlowController | null = null;
+
+function syncAutomationSettings(): void {
+  autoChat.setCustomPresets(settings.customChatPresetsText);
+  autoChat.setCustomCooldownMs(settings.chatCooldownSec * 1000);
+  mainAutoFlow?.updateSettings({
+    autoFlowEnabled: settings.autoFlowEnabled,
+    autoResetSessionEnabled: settings.autoResetSessionEnabled,
+  });
+  headlessRunner.updateSettings(getHeadlessRuntimeSettings());
+}
 
 function getPrefsFilePath(): string {
   return path.join(app.getPath('userData'), 'prefs.json');
@@ -165,6 +223,19 @@ function loadSavedPreferences(): void {
     if (raw.chatIntensity === 'low' || raw.chatIntensity === 'medium' || raw.chatIntensity === 'high') {
       settings.chatIntensity = raw.chatIntensity;
     }
+    if (typeof raw.customChatPresetsText === 'string') {
+      settings.customChatPresetsText = raw.customChatPresetsText;
+    }
+    if (typeof raw.chatCooldownSec === 'number' && Number.isFinite(raw.chatCooldownSec)) {
+      settings.chatCooldownSec = Math.max(5, Math.min(120, Math.round(raw.chatCooldownSec)));
+    }
+    if (typeof raw.autoFlowEnabled === 'boolean') settings.autoFlowEnabled = raw.autoFlowEnabled;
+    if (typeof raw.autoResetSessionEnabled === 'boolean') {
+      settings.autoResetSessionEnabled = raw.autoResetSessionEnabled;
+    }
+    if (typeof raw.headlessSessionCount === 'number' && Number.isFinite(raw.headlessSessionCount)) {
+      settings.headlessSessionCount = Math.max(1, Math.min(20, Math.floor(raw.headlessSessionCount)));
+    }
     if (typeof raw.attackStyleEnabled === 'boolean') settings.attackStyleEnabled = raw.attackStyleEnabled;
     if (typeof raw.openingBookEnabled === 'boolean') settings.openingBookEnabled = raw.openingBookEnabled;
     if (typeof raw.cloudBookEnabled === 'boolean') settings.cloudBookEnabled = raw.cloudBookEnabled;
@@ -189,6 +260,11 @@ function savePreferences(): void {
       autoMoveEnabled: settings.autoMoveEnabled,
       autoChatEnabled: settings.autoChatEnabled,
       chatIntensity: settings.chatIntensity,
+      customChatPresetsText: settings.customChatPresetsText,
+      chatCooldownSec: settings.chatCooldownSec,
+      autoFlowEnabled: settings.autoFlowEnabled,
+      autoResetSessionEnabled: settings.autoResetSessionEnabled,
+      headlessSessionCount: settings.headlessSessionCount,
       attackStyleEnabled: settings.attackStyleEnabled,
       openingBookEnabled: settings.openingBookEnabled,
       cloudBookEnabled: settings.cloudBookEnabled,
@@ -311,6 +387,25 @@ function clearLastDecisionUi(): void {
   }
 }
 
+function recordSystemDebug(rawPreview: string, parsedEvent: string): void {
+  const snap = socketBridge.getDebugSnapshot();
+  const line = debugRingBuffer.push({
+    timestamp: Date.now(),
+    direction: 'SYS',
+    isBinary: false,
+    size: 0,
+    rawPreview,
+    parsedEvent,
+    phase: snap.phase,
+    mySide: snap.mySide,
+    turn: snap.turn,
+    roomId: snap.roomId,
+  });
+  if (debugModeEnabled && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('debug:line', line);
+  }
+}
+
 function sendRawWebSocketPayload(payload: { isBinary: boolean; base64?: string; text?: string }): boolean {
   if (!activeWebviewContents || activeWebviewContents.isDestroyed()) {
     return false;
@@ -319,14 +414,7 @@ function sendRawWebSocketPayload(payload: { isBinary: boolean; base64?: string; 
   return true;
 }
 
-function scheduleAutoChat(event: ChatEventKind, force = false): void {
-  if (!settings.autoChatEnabled) return;
-  const st = store.getState();
-  if (st.isSpectator || !st.socketConnected) return;
-
-  const text = autoChat.maybeGenerate(event, settings.chatIntensity, { force });
-  if (!text) return;
-
+function enqueueMainChatText(text: string): void {
   const delayMs = computeHumanChatDelayMs(text);
   cancelPendingAutoChat();
 
@@ -342,6 +430,80 @@ function scheduleAutoChat(event: ChatEventKind, force = false): void {
   }, delayMs);
 }
 
+function scheduleAutoChat(event: ChatEventKind, force = false): void {
+  if (!settings.autoChatEnabled) return;
+  if (autoChat.hasCustomPresets()) return;
+  const st = store.getState();
+  if (st.isSpectator || !st.socketConnected) return;
+
+  const text = autoChat.maybeGenerate(event, settings.chatIntensity, { force });
+  if (!text) return;
+
+  enqueueMainChatText(text);
+}
+
+function scheduleCustomMilestoneChat(milestone: CustomChatMilestone): void {
+  if (!settings.autoChatEnabled || !autoChat.hasCustomPresets()) return;
+  const st = store.getState();
+  if (st.isSpectator || !st.socketConnected) return;
+
+  const text = autoChat.maybeGenerateForMilestone(milestone, settings.chatIntensity);
+  if (!text) return;
+
+  enqueueMainChatText(text);
+}
+
+function maybeTriggerCustomMilestoneForCurrentPly(): void {
+  if (!settings.autoChatEnabled || !autoChat.hasCustomPresets()) return;
+  const st = store.getState();
+  if (!st.matchActive || st.isSpectator || !st.socketConnected) return;
+  const milestone = detectCustomChatMilestoneForPly(st.moveHistory.length);
+  if (milestone) {
+    scheduleCustomMilestoneChat(milestone);
+  }
+}
+
+async function performMainGuestSessionReset(): Promise<void> {
+  cancelPendingAutoMove();
+  cancelPendingAutoChat();
+  mainAutoFlow?.cancelAll();
+  clearLastDecisionUi();
+  prevEvalCpForChat = null;
+  minEvalCpInMatch = 0;
+  autoChat.resetForNewMatch();
+
+  recordSystemDebug('clearing guest cookies/storage & reconnecting', 'SESSION_RESET');
+
+  if (activeWebviewContents && !activeWebviewContents.isDestroyed()) {
+    try {
+      activeWebviewContents.send('webview-ws:reset-session');
+    } catch {
+      // ignore if guest already navigating
+    }
+  }
+
+  try {
+    const guestSession = session.fromPartition('persist:emchess');
+    await guestSession.clearStorageData({
+      storages: ['cookies', 'localstorage', 'indexdb', 'websql', 'cachestorage', 'serviceworkers'],
+    });
+    await guestSession.clearCache();
+  } catch {
+    // ignore storage clear error
+  }
+
+  socketBridge.resetSession();
+  broadcastState();
+
+  if (activeWebviewContents && !activeWebviewContents.isDestroyed()) {
+    try {
+      await activeWebviewContents.loadURL(GAME_HOME_URL);
+    } catch {
+      // ignore navigation abort
+    }
+  }
+}
+
 function getFullStatePayload() {
   const match = store.getState();
   return {
@@ -353,6 +515,8 @@ function getFullStatePayload() {
       currentFen: match.currentFen,
       socketConnected: match.socketConnected,
       moveHistory: match.moveHistory,
+      hearts: match.hearts,
+      sessionResetCount: match.sessionResetCount,
     },
     system: {
       ready: engine?.isReady() ?? false,
@@ -366,6 +530,11 @@ function getFullStatePayload() {
       autoMoveEnabled: settings.autoMoveEnabled,
       autoChatEnabled: settings.autoChatEnabled,
       chatIntensity: settings.chatIntensity,
+      customChatPresetsText: settings.customChatPresetsText,
+      chatCooldownSec: settings.chatCooldownSec,
+      autoFlowEnabled: settings.autoFlowEnabled,
+      autoResetSessionEnabled: settings.autoResetSessionEnabled,
+      headlessSessionCount: settings.headlessSessionCount,
       attackStyleEnabled: settings.attackStyleEnabled,
       openingBookEnabled: settings.openingBookEnabled,
       cloudBookEnabled: settings.cloudBookEnabled,
@@ -389,6 +558,12 @@ function getFullStatePayload() {
 function broadcastDebugStatus(): void {
   if (!debugModeEnabled || !mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.webContents.send('debug:status', socketBridge.getDebugSnapshot());
+}
+
+function broadcastHeadlessStats(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('headless:stats', headlessRunner.getStats());
+  }
 }
 
 function broadcastState(): void {
@@ -584,6 +759,7 @@ async function runAnalysis(
           autoChat.onTurnChanged();
 
           evaluateChatTriggersAfterDecision(fenSnapshot, bestMove, decision);
+          maybeTriggerCustomMilestoneForCurrentPly();
 
           if (decisionEngine && nextFen) {
             decisionEngine.startPostMovePrefetchAndPonder(
@@ -773,6 +949,24 @@ function registerIpcHandlers(): void {
     ) {
       settings.chatIntensity = partial.chatIntensity;
     }
+    if (typeof partial.customChatPresetsText === 'string') {
+      settings.customChatPresetsText = partial.customChatPresetsText;
+    }
+    if (typeof partial.chatCooldownSec === 'number' && Number.isFinite(partial.chatCooldownSec)) {
+      settings.chatCooldownSec = Math.max(5, Math.min(120, Math.round(partial.chatCooldownSec)));
+    }
+    if (typeof partial.autoFlowEnabled === 'boolean') {
+      settings.autoFlowEnabled = partial.autoFlowEnabled;
+    }
+    if (typeof partial.autoResetSessionEnabled === 'boolean') {
+      settings.autoResetSessionEnabled = partial.autoResetSessionEnabled;
+    }
+    if (
+      typeof partial.headlessSessionCount === 'number' &&
+      Number.isFinite(partial.headlessSessionCount)
+    ) {
+      settings.headlessSessionCount = Math.max(1, Math.min(20, Math.floor(partial.headlessSessionCount)));
+    }
     if (typeof partial.attackStyleEnabled === 'boolean') {
       settings.attackStyleEnabled = partial.attackStyleEnabled;
     }
@@ -807,6 +1001,7 @@ function registerIpcHandlers(): void {
       }
     }
 
+    syncAutomationSettings();
     savePreferences();
     if (coreOptsChanged && engine) {
       await engine.updateOptions(settings.threads, settings.hashMb);
@@ -815,26 +1010,32 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
-  // Hidden Black-Box Debug Mode IPC (100% RAM ring buffer until explicitly exported)
-  const recordSystemDebug = (rawPreview: string, parsedEvent: string) => {
-    const snap = socketBridge.getDebugSnapshot();
-    const line = debugRingBuffer.push({
-      timestamp: Date.now(),
-      direction: 'SYS',
-      isBinary: false,
-      size: 0,
-      rawPreview,
-      parsedEvent,
-      phase: snap.phase,
-      mySide: snap.mySide,
-      turn: snap.turn,
-      roomId: snap.roomId,
-    });
-    if (debugModeEnabled && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('debug:line', line);
-    }
-  };
+  ipcMain.handle('session:reset', async () => {
+    await performMainGuestSessionReset();
+    return { ok: true };
+  });
 
+  // Headless Multi-Session Runner IPC
+  ipcMain.handle('headless:get-stats', () => headlessRunner.getStats());
+  ipcMain.handle('headless:start', (_ev, count: number) => {
+    const clamped = Math.max(1, Math.min(20, Math.floor(Number(count)) || settings.headlessSessionCount));
+    settings.headlessSessionCount = clamped;
+    savePreferences();
+    headlessRunner.updateSettings(getHeadlessRuntimeSettings());
+    const stats = headlessRunner.start(clamped);
+    recordSystemDebug(`count=${clamped} endpoint=${headlessRunner.getEndpointUrl() ? 'ready' : 'waiting'}`, 'HEADLESS_START');
+    broadcastState();
+    broadcastHeadlessStats();
+    return stats;
+  });
+  ipcMain.handle('headless:stop', () => {
+    const stats = headlessRunner.stop();
+    recordSystemDebug('stopped all headless sessions', 'HEADLESS_STOP');
+    broadcastHeadlessStats();
+    return stats;
+  });
+
+  // Hidden Black-Box Debug Mode IPC (100% RAM ring buffer until explicitly exported)
   ipcMain.handle('debug:set-mode', (_ev, enabled: boolean) => {
     debugModeEnabled = Boolean(enabled);
     if (!debugModeEnabled) {
@@ -914,6 +1115,18 @@ function registerIpcHandlers(): void {
   // Native WebView WebSocket IPC channels
   ipcMain.on('webview-ws:open', (ev, payload?: { url?: string }) => {
     activeWebviewContents = ev.sender;
+    if (payload?.url && /^wss?:\/\//i.test(payload.url)) {
+      const low = payload.url.toLowerCase();
+      if (
+        low.includes('ziga') ||
+        low.includes('chess') ||
+        low.includes('game') ||
+        low.includes('socket.io') ||
+        !headlessRunner.getEndpointUrl()
+      ) {
+        headlessRunner.setEndpointUrl(payload.url);
+      }
+    }
     socketBridge.onWebViewSocketOpen();
     recordSystemDebug(payload?.url ? `url=${payload.url}` : 'ws-open', 'WS_OPEN');
     broadcastState();
@@ -929,6 +1142,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.on('webview-ws:frame', (ev, msg: WebViewFrameMessage) => {
     activeWebviewContents = ev.sender;
+    if (!headlessRunner.getEndpointUrl() && msg.url && /^wss?:\/\//i.test(msg.url)) {
+      headlessRunner.setEndpointUrl(msg.url);
+    }
     socketBridge.handleWebViewFrame(msg);
   });
 
@@ -950,7 +1166,22 @@ function registerIpcHandlers(): void {
 }
 
 function wireBridgeEvents(): void {
-  store.subscribe(() => broadcastState());
+  mainAutoFlow = new AutoFlowController({
+    getState: () => store.getState(),
+    sendPayload: (payload) => sendRawWebSocketPayload(payload),
+    onSessionReset: () => performMainGuestSessionReset(),
+    onLog: (ev) => recordSystemDebug(ev, 'AUTO_FLOW'),
+  });
+  syncAutomationSettings();
+
+  headlessRunner.on('stats', () => {
+    broadcastHeadlessStats();
+  });
+
+  store.subscribe((nextState) => {
+    mainAutoFlow?.onStateChanged(nextState);
+    broadcastState();
+  });
 
   // Always-On Background Ring Buffer (records every IN/OUT frame into RAM even while panel is hidden)
   socketBridge.on('debug-frame', (rec: DebugFrameRecord) => {
@@ -971,6 +1202,15 @@ function wireBridgeEvents(): void {
       mainWindow.webContents.send('debug:line', line);
       broadcastDebugStatus();
     }
+  });
+
+  socketBridge.on('hearts-updated', (info: { hearts: number }) => {
+    mainAutoFlow?.onHeartsUpdated(info.hearts);
+    broadcastState();
+  });
+
+  socketBridge.on('waiting-ready', (st) => {
+    mainAutoFlow?.onStateChanged(st);
   });
 
   socketBridge.on('match-started', () => {
@@ -997,6 +1237,7 @@ function wireBridgeEvents(): void {
     'board-updated',
     (info: { lastOppMove: string | null; wasCapture: boolean }) => {
       autoChat.onTurnChanged();
+      maybeTriggerCustomMilestoneForCurrentPly();
       if (info.lastOppMove === null) {
         clearLastDecisionUi();
       }
@@ -1009,6 +1250,7 @@ function wireBridgeEvents(): void {
   socketBridge.on('self-move', () => {
     cancelPendingAutoMove();
     autoChat.onTurnChanged();
+    maybeTriggerCustomMilestoneForCurrentPly();
     if (decisionEngine) {
       decisionEngine.startPostMovePrefetchAndPonder(
         store.getState().currentFen,
@@ -1023,6 +1265,11 @@ function wireBridgeEvents(): void {
     clearLastDecisionUi();
     broadcastState();
     if (store.getState().isSpectator) return;
+
+    if (autoChat.hasCustomPresets()) {
+      scheduleCustomMilestoneChat('GAME_END');
+      return;
+    }
 
     let endEvent: ChatEventKind | null = null;
     if (info.result === 'win') endEvent = 'WIN';
@@ -1039,7 +1286,7 @@ function wireBridgeEvents(): void {
   });
 
   oppSlowCheckInterval = setInterval(() => {
-    if (!settings.autoChatEnabled) return;
+    if (!settings.autoChatEnabled || autoChat.hasCustomPresets()) return;
     const st = store.getState();
     if (st.isSpectator || !st.matchActive || st.phase !== 'WAITING_OPPONENT') return;
     const started = socketBridge.getOpponentTurnStartMs();
@@ -1071,11 +1318,15 @@ app.whenReady().then(async () => {
 
   await initCoreSystem();
   broadcastState();
+  broadcastHeadlessStats();
 });
 
 app.on('window-all-closed', async () => {
   cancelPendingAutoMove();
   cancelPendingAutoChat();
+  mainAutoFlow?.dispose();
+  headlessRunner.stop();
+  sharedEnginePool.cancelAll();
   if (oppSlowCheckInterval) {
     clearInterval(oppSlowCheckInterval);
     oppSlowCheckInterval = null;

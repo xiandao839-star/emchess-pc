@@ -2,6 +2,30 @@
  * Renderer UI controller — interactive 9x10 Xiangqi board, settings, and hidden diagnostics drawer.
  */
 
+interface HeadlessSessionRow {
+  sessionId: string;
+  index: number;
+  status: string;
+  phase: string;
+  hearts: number | null;
+  gamesCompleted: number;
+  chatsSent: number;
+  sessionResets: number;
+  lastError: string | null;
+}
+
+interface HeadlessStatsPayload {
+  running: boolean;
+  targetCount: number;
+  activeSessions: number;
+  completedGames: number;
+  totalChatsSent: number;
+  totalSessionResets: number;
+  queueDepth: number;
+  hasEndpoint: boolean;
+  sessions: HeadlessSessionRow[];
+}
+
 interface EmChessApi {
   getInitialState: () => Promise<AppStatePayload>;
   getWebviewPreloadPath: () => Promise<string>;
@@ -10,6 +34,10 @@ interface EmChessApi {
   newGame: () => Promise<{ ok: boolean }>;
   toggleSide: (redBottom: boolean) => Promise<{ ok: boolean }>;
   updateSettings: (partial: Record<string, unknown>) => Promise<{ ok: boolean }>;
+  resetGuestSession: () => Promise<{ ok: boolean }>;
+  getHeadlessStats: () => Promise<HeadlessStatsPayload>;
+  startHeadless: (count: number) => Promise<HeadlessStatsPayload>;
+  stopHeadless: () => Promise<HeadlessStatsPayload>;
   setDebugMode: (enabled: boolean) => Promise<{
     ok: boolean;
     enabled: boolean;
@@ -23,6 +51,7 @@ interface EmChessApi {
   onStateUpdate: (cb: (data: AppStatePayload) => void) => () => void;
   onPvUpdate: (cb: (data: PvUpdatePayload) => void) => () => void;
   onDecision: (cb: (data: DecisionPayload | null) => void) => () => void;
+  onHeadlessStats: (cb: (data: HeadlessStatsPayload) => void) => () => void;
   onDebugLine: (cb: (line: string) => void) => () => void;
   onDebugStatus: (cb: (data: DebugStatusPayload) => void) => () => void;
 }
@@ -36,6 +65,8 @@ interface AppStatePayload {
     currentFen: string;
     socketConnected: boolean;
     moveHistory: string[];
+    hearts: number | null;
+    sessionResetCount: number;
   };
   system: {
     ready: boolean;
@@ -49,6 +80,11 @@ interface AppStatePayload {
     autoMoveEnabled: boolean;
     autoChatEnabled: boolean;
     chatIntensity: 'low' | 'medium' | 'high';
+    customChatPresetsText: string;
+    chatCooldownSec: number;
+    autoFlowEnabled: boolean;
+    autoResetSessionEnabled: boolean;
+    headlessSessionCount: number;
     attackStyleEnabled: boolean;
     openingBookEnabled: boolean;
     cloudBookEnabled: boolean;
@@ -86,6 +122,7 @@ interface DebugStatusPayload {
   transportMode: string;
   hasRoomHeader: boolean;
   hasMoveTemplate: boolean;
+  hearts?: number | null;
 }
 
 interface Window {
@@ -338,6 +375,79 @@ function applyDecision(decision: DecisionPayload | null): void {
   renderBoard();
 }
 
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function formatWorkerStatusBadge(status: string): string {
+  switch (status) {
+    case 'running':
+      return '<span class="hl-badge hl-badge-ok">Đang chạy</span>';
+    case 'connecting':
+      return '<span class="hl-badge hl-badge-warn">Đang kết nối</span>';
+    case 'resetting':
+      return '<span class="hl-badge hl-badge-warn">Làm mới phiên</span>';
+    case 'error':
+      return '<span class="hl-badge hl-badge-err">Lỗi kết nối</span>';
+    case 'stopped':
+      return '<span class="hl-badge hl-badge-muted">Đã dừng</span>';
+    default:
+      return '<span class="hl-badge hl-badge-muted">Chờ</span>';
+  }
+}
+
+function switchWorkspaceTab(tab: 'main' | 'headless'): void {
+  const isHeadless = tab === 'headless';
+  $('tab-main').classList.toggle('active', !isHeadless);
+  $('tab-main').setAttribute('aria-selected', String(!isHeadless));
+  $('tab-headless').classList.toggle('active', isHeadless);
+  $('tab-headless').setAttribute('aria-selected', String(isHeadless));
+  $('webview-host').classList.toggle('hidden', isHeadless);
+  $('headless-pane').classList.toggle('hidden', !isHeadless);
+}
+
+function applyHeadlessStats(stats: HeadlessStatsPayload): void {
+  $('hl-stat-active').textContent = String(stats.activeSessions);
+  $('hl-stat-games').textContent = String(stats.completedGames);
+  $('hl-stat-chats').textContent = String(stats.totalChatsSent);
+  $('hl-stat-resets').textContent = String(stats.totalSessionResets);
+
+  const btnStart = $('btn-headless-start') as HTMLButtonElement;
+  const btnStop = $('btn-headless-stop') as HTMLButtonElement;
+  btnStart.disabled = stats.running;
+  btnStop.disabled = !stats.running;
+
+  const hint = $('hl-endpoint-hint');
+  hint.classList.toggle('hidden', !(stats.running && !stats.hasEndpoint));
+
+  const tbody = $('hl-sessions-body');
+  if (!stats.sessions || stats.sessions.length === 0) {
+    tbody.innerHTML =
+      '<tr><td colspan="7" class="hl-empty">Chưa có phiên nền nào đang chạy. Chọn số phiên và nhấn Bắt đầu.</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = stats.sessions
+    .map((s) => {
+      const heartsText = s.hearts !== null ? String(s.hearts) : '--';
+      const phaseText = formatPhaseLabel(s.phase, false, false);
+      return `<tr>
+        <td><code>${escapeHtml(s.sessionId)}</code></td>
+        <td>${formatWorkerStatusBadge(s.status)}</td>
+        <td>${escapeHtml(phaseText)}</td>
+        <td>${escapeHtml(heartsText)}</td>
+        <td>${s.gamesCompleted}</td>
+        <td>${s.chatsSent}</td>
+        <td>${s.sessionResets}</td>
+      </tr>`;
+    })
+    .join('');
+}
+
 function applyState(state: AppStatePayload): void {
   currentFen = state.match.currentFen;
   redBottom = state.match.redBottom;
@@ -362,6 +472,18 @@ function applyState(state: AppStatePayload): void {
     pillRole.className = 'pill pill-muted';
   }
 
+  const pillHearts = $('pill-hearts');
+  if (state.match.hearts === null || state.match.hearts === undefined) {
+    pillHearts.textContent = 'Lượt chơi (♥): --';
+    pillHearts.className = 'pill pill-muted';
+  } else if (state.match.hearts === 0) {
+    pillHearts.textContent = 'Lượt chơi (♥): 0';
+    pillHearts.className = 'pill pill-danger';
+  } else {
+    pillHearts.textContent = `Lượt chơi (♥): ${state.match.hearts}`;
+    pillHearts.className = 'pill pill-ok';
+  }
+
   $('hud-phase-badge').textContent = formatPhaseLabel(
     state.match.phase,
     state.match.isSpectator,
@@ -383,12 +505,33 @@ function applyState(state: AppStatePayload): void {
   ($('sel-hash') as HTMLSelectElement).value = String(state.settings.hashMb);
 
   const chkAutoMove = $('chk-automove') as HTMLInputElement;
+  const chkAutoFlow = $('chk-autoflow') as HTMLInputElement;
+  const chkAutoReset = $('chk-autoreset') as HTMLInputElement;
   const chkAutoChat = $('chk-autochat') as HTMLInputElement;
   const selChatLevel = $('sel-chat-level') as HTMLSelectElement;
+  const rngCooldown = $('rng-chat-cooldown') as HTMLInputElement;
+  const txtPresets = $('txt-chat-presets') as HTMLTextAreaElement;
+  const numHeadless = $('num-headless-count') as HTMLInputElement;
 
   chkAutoMove.checked = state.settings.autoMoveEnabled;
+  chkAutoFlow.checked = state.settings.autoFlowEnabled;
+  chkAutoReset.checked = state.settings.autoResetSessionEnabled;
   chkAutoChat.checked = state.settings.autoChatEnabled;
   selChatLevel.value = state.settings.chatIntensity;
+
+  const cooldownSec = state.settings.chatCooldownSec || 20;
+  if (document.activeElement !== rngCooldown) {
+    rngCooldown.value = String(cooldownSec);
+  }
+  $('lbl-chat-cooldown').textContent = `${cooldownSec}s`;
+
+  if (document.activeElement !== txtPresets) {
+    txtPresets.value = state.settings.customChatPresetsText || '';
+  }
+
+  if (document.activeElement !== numHeadless && state.settings.headlessSessionCount) {
+    numHeadless.value = String(state.settings.headlessSessionCount);
+  }
 
   chkAutoMove.disabled = state.match.isSpectator;
   chkAutoChat.disabled = state.match.isSpectator;
@@ -480,7 +623,27 @@ function wireUiEvents(): void {
   });
   $('btn-wv-reload').addEventListener('click', () => webviewEl?.reload());
   $('btn-wv-home').addEventListener('click', () => {
+    switchWorkspaceTab('main');
     webviewEl?.loadURL(HOME_URL);
+  });
+
+  $('tab-main').addEventListener('click', () => switchWorkspaceTab('main'));
+  $('tab-headless').addEventListener('click', () => {
+    switchWorkspaceTab('headless');
+    void window.emchess.getHeadlessStats().then(applyHeadlessStats);
+  });
+
+  $('btn-headless-start').addEventListener('click', async () => {
+    const countInput = $('num-headless-count') as HTMLInputElement;
+    const count = Math.max(1, Math.min(20, parseInt(countInput.value, 10) || 2));
+    countInput.value = String(count);
+    const stats = await window.emchess.startHeadless(count);
+    applyHeadlessStats(stats);
+  });
+
+  $('btn-headless-stop').addEventListener('click', async () => {
+    const stats = await window.emchess.stopHeadless();
+    applyHeadlessStats(stats);
   });
 
   // Triple-click logo trigger for Hidden Debug Drawer
@@ -540,14 +703,29 @@ function wireUiEvents(): void {
   const pushSettings = () => {
     const threadsVal = Math.max(1, parseInt(($('num-threads') as HTMLInputElement).value, 10) || 2);
     const hashVal = Math.max(64, parseInt(($('sel-hash') as HTMLSelectElement).value, 10) || 128);
+    const cooldownVal = Math.max(
+      5,
+      Math.min(120, parseInt(($('rng-chat-cooldown') as HTMLInputElement).value, 10) || 20)
+    );
+    const headlessCountVal = Math.max(
+      1,
+      Math.min(20, parseInt(($('num-headless-count') as HTMLInputElement).value, 10) || 2)
+    );
+    $('lbl-chat-cooldown').textContent = `${cooldownVal}s`;
+
     void window.emchess.updateSettings({
       strengthProfile: ($('sel-strength') as HTMLSelectElement).value,
       searchModeKey: ($('sel-mode') as HTMLSelectElement).value,
       threads: threadsVal,
       hashMb: hashVal,
       autoMoveEnabled: ($('chk-automove') as HTMLInputElement).checked,
+      autoFlowEnabled: ($('chk-autoflow') as HTMLInputElement).checked,
+      autoResetSessionEnabled: ($('chk-autoreset') as HTMLInputElement).checked,
       autoChatEnabled: ($('chk-autochat') as HTMLInputElement).checked,
       chatIntensity: ($('sel-chat-level') as HTMLSelectElement).value,
+      chatCooldownSec: cooldownVal,
+      customChatPresetsText: ($('txt-chat-presets') as HTMLTextAreaElement).value,
+      headlessSessionCount: headlessCountVal,
       attackStyleEnabled: ($('chk-attack') as HTMLInputElement).checked,
       openingBookEnabled: ($('chk-book') as HTMLInputElement).checked,
       cloudBookEnabled: ($('chk-cloud') as HTMLInputElement).checked,
@@ -562,8 +740,12 @@ function wireUiEvents(): void {
     'num-threads',
     'sel-hash',
     'chk-automove',
+    'chk-autoflow',
+    'chk-autoreset',
     'chk-autochat',
     'sel-chat-level',
+    'rng-chat-cooldown',
+    'num-headless-count',
     'chk-attack',
     'chk-book',
     'chk-cloud',
@@ -572,6 +754,21 @@ function wireUiEvents(): void {
   ].forEach((id) => {
     $(id).addEventListener('change', pushSettings);
   });
+
+  $('rng-chat-cooldown').addEventListener('input', () => {
+    const val = ($('rng-chat-cooldown') as HTMLInputElement).value;
+    $('lbl-chat-cooldown').textContent = `${val}s`;
+  });
+
+  let presetsSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  $('txt-chat-presets').addEventListener('input', () => {
+    if (presetsSaveTimer) clearTimeout(presetsSaveTimer);
+    presetsSaveTimer = setTimeout(() => {
+      presetsSaveTimer = null;
+      pushSettings();
+    }, 350);
+  });
+  $('txt-chat-presets').addEventListener('blur', pushSettings);
 
   // Secret Ctrl+Shift+D toggles Hidden Debug Drawer; block unauthorized inspect shortcuts otherwise
   window.addEventListener(
@@ -606,14 +803,17 @@ function wireUiEvents(): void {
 
 async function bootstrap(): Promise<void> {
   wireUiEvents();
-  const [preloadUrl, initState] = await Promise.all([
+  const [preloadUrl, initState, initHeadless] = await Promise.all([
     window.emchess.getWebviewPreloadPath(),
     window.emchess.getInitialState(),
+    window.emchess.getHeadlessStats(),
   ]);
   setupWebView(preloadUrl);
   applyState(initState);
+  applyHeadlessStats(initHeadless);
 
   window.emchess.onStateUpdate((st) => applyState(st));
+  window.emchess.onHeadlessStats((stats) => applyHeadlessStats(stats));
   window.emchess.onPvUpdate((pv) => {
     bestMoveArrow = pv.bestMove || bestMoveArrow;
     $('hud-best-move').textContent = pv.bestMove || '--';

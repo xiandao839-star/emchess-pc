@@ -19,18 +19,85 @@
           <button id="btn-wv-reload" class="icon-btn" title="Tải lại">↻</button>
           <button id="btn-wv-home" class="icon-btn" title="Trang chủ">⌂</button>
         </div>
+        <div class="mode-tabs" role="tablist">
+          <button id="tab-main" class="mode-tab active" role="tab" aria-selected="true">Bàn chính</button>
+          <button id="tab-headless" class="mode-tab" role="tab" aria-selected="false">Đa phiên (Headless)</button>
+        </div>
       </div>
 
       <div class="status-pills">
         <span id="pill-system" class="pill pill-warn">Hệ thống: Đang khởi tạo</span>
         <span id="pill-sync" class="pill pill-muted">Đồng bộ: Chờ kết nối</span>
         <span id="pill-role" class="pill pill-muted">Vai trò: Chờ vào bàn</span>
+        <span id="pill-hearts" class="pill pill-muted">Lượt chơi (♥): --</span>
       </div>
     </header>
 
     <main class="workspace">
       <section class="webview-pane">
         <div id="webview-host" class="webview-host"></div>
+
+        <!-- Headless Multi-Session Runner View (toggled via "Đa phiên (Headless)" tab) -->
+        <div id="headless-pane" class="headless-pane hidden">
+          <div class="headless-header">
+            <div>
+              <div class="headless-title">Chế độ chạy đa phiên nền (Headless)</div>
+              <div class="headless-sub">Mỗi phiên kết nối độc lập, không cần hiển thị trình duyệt • Dùng chung hàng đợi tính toán</div>
+            </div>
+            <div class="headless-controls">
+              <label class="headless-count-label">
+                Số phiên
+                <input id="num-headless-count" type="number" min="1" max="20" value="2" />
+              </label>
+              <button id="btn-headless-start" class="btn btn-primary">Bắt đầu</button>
+              <button id="btn-headless-stop" class="btn" disabled>Dừng tất cả</button>
+            </div>
+          </div>
+
+          <div class="headless-stats-grid">
+            <div class="stat-card">
+              <div class="stat-label">Số phiên đang chạy</div>
+              <div id="hl-stat-active" class="stat-value">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Tổng số ván hoàn thành</div>
+              <div id="hl-stat-games" class="stat-value">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Tổng số câu chat đã gửi</div>
+              <div id="hl-stat-chats" class="stat-value">0</div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-label">Số lần làm mới phiên</div>
+              <div id="hl-stat-resets" class="stat-value">0</div>
+            </div>
+          </div>
+
+          <div id="hl-endpoint-hint" class="headless-hint hidden">
+            Đang chờ nhận máy chủ trò chơi từ tab Bàn chính để khởi tạo kết nối các phiên nền...
+          </div>
+
+          <div class="headless-table-wrap">
+            <table class="headless-table">
+              <thead>
+                <tr>
+                  <th>Mã phiên</th>
+                  <th>Trạng thái</th>
+                  <th>Giai đoạn</th>
+                  <th>Lượt (♥)</th>
+                  <th>Ván xong</th>
+                  <th>Chat</th>
+                  <th>Làm mới</th>
+                </tr>
+              </thead>
+              <tbody id="hl-sessions-body">
+                <tr>
+                  <td colspan="7" class="hl-empty">Chưa có phiên nền nào đang chạy. Chọn số phiên và nhấn Bắt đầu.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
 
         <!-- Hidden diagnostics drawer (toggled via Ctrl+Shift+D or triple-clicking logo) -->
         <div id="debug-drawer" class="debug-drawer hidden">
@@ -133,6 +200,22 @@
 
             <div class="auto-row">
               <label class="toggle toggle-strong">
+                <input id="chk-autoflow" type="checkbox" />
+                <span>Tự động vào bàn &amp; Sẵn sàng</span>
+              </label>
+            </div>
+
+            <div class="auto-row">
+              <label class="toggle">
+                <input id="chk-autoreset" type="checkbox" />
+                <span>Tự làm mới phiên khi hết lượt (♥ = 0)</span>
+              </label>
+            </div>
+
+            <div class="auto-divider"></div>
+
+            <div class="auto-row">
+              <label class="toggle toggle-strong">
                 <input id="chk-autochat" type="checkbox" />
                 <span>Tự động Chat</span>
               </label>
@@ -141,6 +224,25 @@
                 <option value="medium" selected>Vừa</option>
                 <option value="high">Gáy mạnh</option>
               </select>
+            </div>
+
+            <div class="chat-preset-box">
+              <div class="cooldown-row">
+                <span class="preset-label-text">Giãn cách gửi (Cooldown)</span>
+                <div class="cooldown-control">
+                  <input id="rng-chat-cooldown" type="range" min="5" max="120" step="5" value="20" />
+                  <span id="lbl-chat-cooldown" class="cooldown-val">20s</span>
+                </div>
+              </div>
+              <label class="preset-field">
+                <span class="preset-label-text">Mẫu câu Chat tùy chỉnh (mỗi dòng 1 câu)</span>
+                <textarea
+                  id="txt-chat-presets"
+                  class="chat-presets-input"
+                  rows="3"
+                  placeholder="Mỗi dòng 1 câu — chọn ngẫu nhiên không lặp (sau nước 4, giữa ván, hết ván). Để trống để dùng kho mặc định."
+                ></textarea>
+              </label>
             </div>
           </div>
 

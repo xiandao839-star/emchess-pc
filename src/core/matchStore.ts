@@ -43,6 +43,8 @@ export interface MatchBoardState {
   matchActive: boolean;
   reconnecting: boolean;
   waitingReady: boolean;
+  hearts: number | null;
+  sessionResetCount: number;
   version: number;
 }
 
@@ -64,7 +66,9 @@ export type MatchIntent =
     }
   | { type: 'ConnectionChanged'; socketConnected: boolean; reconnecting?: boolean }
   | { type: 'ManualSideToggle'; redBottom: boolean }
-  | { type: 'SpectatorModeChanged'; isSpectator: boolean };
+  | { type: 'SpectatorModeChanged'; isSpectator: boolean }
+  | { type: 'HeartsUpdated'; hearts: number | null }
+  | { type: 'SessionReset' };
 
 const SELF_ECHO_WINDOW_MS = 3000;
 
@@ -121,6 +125,8 @@ export function createInitialMatchState(): MatchBoardState {
     matchActive: false,
     reconnecting: false,
     waitingReady: false,
+    hearts: null,
+    sessionResetCount: 0,
     version: 0,
   };
 }
@@ -229,7 +235,7 @@ export class MatchStore {
     const next = this.reduce(prev, intent);
     this.state = next;
 
-    if (intent.type === 'MatchStarted') {
+    if (intent.type === 'MatchStarted' || intent.type === 'SessionReset') {
       this.clearVisitedFens();
       this.clearRejectedMoves();
       this.recordVisitedFen(STARTPOS_FEN);
@@ -500,6 +506,23 @@ export class MatchStore {
         return {
           ...cur,
           isSpectator: intent.isSpectator,
+          version,
+        };
+      }
+
+      case 'HeartsUpdated': {
+        return {
+          ...cur,
+          hearts: intent.hearts,
+          version,
+        };
+      }
+
+      case 'SessionReset': {
+        return {
+          ...createInitialMatchState(),
+          matchIndex: cur.matchIndex,
+          sessionResetCount: cur.sessionResetCount + 1,
           version,
         };
       }

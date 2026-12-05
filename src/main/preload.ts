@@ -10,6 +10,11 @@ export interface RendererSettingsPayload {
   autoMoveEnabled: boolean;
   autoChatEnabled: boolean;
   chatIntensity: 'low' | 'medium' | 'high';
+  customChatPresetsText: string;
+  chatCooldownSec: number;
+  autoFlowEnabled: boolean;
+  autoResetSessionEnabled: boolean;
+  headlessSessionCount: number;
   attackStyleEnabled: boolean;
   openingBookEnabled: boolean;
   cloudBookEnabled: boolean;
@@ -28,6 +33,12 @@ contextBridge.exposeInMainWorld('emchess', {
   toggleSide: (redBottom: boolean) => ipcRenderer.invoke('board:toggle-side', redBottom),
   updateSettings: (partial: Partial<RendererSettingsPayload>) =>
     ipcRenderer.invoke('settings:update', partial),
+  resetGuestSession: () => ipcRenderer.invoke('session:reset'),
+
+  // Headless Multi-Session Runner IPC
+  getHeadlessStats: () => ipcRenderer.invoke('headless:get-stats'),
+  startHeadless: (count: number) => ipcRenderer.invoke('headless:start', count),
+  stopHeadless: () => ipcRenderer.invoke('headless:stop'),
 
   // Hidden Black-Box Diagnostics channel
   setDebugMode: (enabled: boolean) => ipcRenderer.invoke('debug:set-mode', enabled),
@@ -50,6 +61,11 @@ contextBridge.exposeInMainWorld('emchess', {
     const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
     ipcRenderer.on('engine:decision', handler);
     return () => ipcRenderer.removeListener('engine:decision', handler);
+  },
+  onHeadlessStats: (cb: (payload: unknown) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
+    ipcRenderer.on('headless:stats', handler);
+    return () => ipcRenderer.removeListener('headless:stats', handler);
   },
   onDebugLine: (cb: (line: string) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, line: string) => cb(line);

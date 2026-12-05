@@ -29,7 +29,11 @@ import {
   createEmptySessionContext,
   decodeBinaryZigaFrame,
   decodeSocketIoTextFrame,
+  encodeAutoFlowEnterLobbyPacket,
+  encodeAutoFlowQuickJoinPacket,
+  encodeAutoFlowReadyPacket,
   EncodedWsPayload,
+  encodeHeartbeatPacket,
   encodeOutgoingChatPacket,
   encodeOutgoingMovePacket,
   GameResultKind,
@@ -63,7 +67,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
   private activeSocketConnected = false;
   private moveTemplate: CapturedMoveTemplate | null = null;
   private chatTemplate: CapturedChatTemplate | null = null;
-  private readonly session: ZigaSessionContext = createEmptySessionContext();
+  private session: ZigaSessionContext = createEmptySessionContext();
   private lastOpponentTurnStartMs = 0;
 
   constructor(private readonly store: MatchStore) {
@@ -107,6 +111,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
       transportMode: this.session.transportMode,
       hasRoomHeader: this.session.binaryRoomHeader !== null,
       hasMoveTemplate: this.moveTemplate !== null,
+      hearts: st.hearts,
     };
   }
 
@@ -147,6 +152,18 @@ export class SocketIoWebViewBridge extends EventEmitter {
   }
 
   /**
+   * Resets all transient session/guest context and store state for a clean session refresh.
+   */
+  public resetSession(): void {
+    this.activeSocketConnected = false;
+    this.moveTemplate = null;
+    this.chatTemplate = null;
+    this.session = createEmptySessionContext();
+    this.clearOpponentTurnTimer();
+    this.store.dispatch({ type: 'SessionReset' });
+  }
+
+  /**
    * Builds a live WebSocket move packet immediately (Move 1 included, zero bait move)
    * using captured template or direct Ziga binary/text wire encoding + live roomId/header.
    */
@@ -166,6 +183,22 @@ export class SocketIoWebViewBridge extends EventEmitter {
    */
   public buildChatPayload(messageText: string): EncodedWsPayload | null {
     return encodeOutgoingChatPacket(messageText, this.chatTemplate, this.session);
+  }
+
+  public buildAutoFlowEnterLobbyPayload(): EncodedWsPayload {
+    return encodeAutoFlowEnterLobbyPacket();
+  }
+
+  public buildAutoFlowQuickJoinPayload(): EncodedWsPayload {
+    return encodeAutoFlowQuickJoinPacket();
+  }
+
+  public buildAutoFlowReadyPayload(): EncodedWsPayload {
+    return encodeAutoFlowReadyPacket();
+  }
+
+  public buildHeartbeatPayload(): EncodedWsPayload {
+    return encodeHeartbeatPacket();
   }
 
   /**
@@ -235,9 +268,9 @@ export class SocketIoWebViewBridge extends EventEmitter {
         ? `MOVE ${event.uciMove}${event.remainSeconds >= 0 ? ` (${event.remainSeconds}s)` : ''}`
         : `SIG ${event.signalType} cmd=0x${event.commandByte.toString(16).toUpperCase()}${
             event.roomId !== undefined ? ` room=${event.roomId}` : ''
-          }${event.redBottom !== undefined ? ` side=${event.redBottom ? 'RED' : 'BLACK'}` : ''}${
-            event.isSpectator ? ' SPECTATOR' : ''
-          }`;
+          }${event.hearts !== undefined ? ` hearts=${event.hearts}` : ''}${
+            event.redBottom !== undefined ? ` side=${event.redBottom ? 'RED' : 'BLACK'}` : ''
+          }${event.isSpectator ? ' SPECTATOR' : ''}`;
       const dbg: DebugFrameRecord = {
         timestamp: msg.timestamp,
         direction: msg.direction,
@@ -268,6 +301,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
     if (event.sessionId !== undefined) this.session.sessionId = event.sessionId;
     if (event.myUserId) this.session.myUserId = event.myUserId;
     if (event.myUsername) this.session.myUsername = event.myUsername;
+    if (event.hearts !== undefined) this.session.hearts = event.hearts;
   }
 
   private resolveAutoSideFromSignal(sig: Extract<ZigaEvent, { kind: 'signal' }>): {
@@ -333,10 +367,20 @@ export class SocketIoWebViewBridge extends EventEmitter {
         return;
       }
 
+      if (event.hearts !== undefined) {
+        this.store.dispatch({ type: 'HeartsUpdated', hearts: event.hearts });
+        this.emit('hearts-updated', {
+          hearts: event.hearts,
+          commandByte: event.commandByte,
+          state: this.store.getState(),
+        });
+      }
+
       const resolved = this.resolveAutoSideFromSignal(event);
 
       switch (event.signalType) {
         case 'USER_INFO':
+        case 'ACCOUNT_INFO':
           if (resolved.isSpectator !== undefined) {
             this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
           }
@@ -449,6 +493,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
             this.emit('game-ended', { state: this.store.getState(), result: event.gameResult });
           }
           this.store.dispatch({ type: 'SeatWaitingReady', waiting: true });
+          this.emit('waiting-ready', this.store.getState());
           break;
 
         case 'SEAT_READY':
