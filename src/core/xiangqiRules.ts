@@ -608,6 +608,18 @@ export function isCaptureMove(fen: string, uciMove: string): boolean {
   return pos.board[tr][tc] !== ' ';
 }
 
+export function getPieceAtSquare(fenOrPlacement: string, uciSquare: string): string | null {
+  const sq = uciSquare.trim().toLowerCase();
+  if (sq.length < 2) return null;
+  const pos = parseFen(`${extractPlacement(fenOrPlacement)} w - - 0 1`);
+  if (!pos) return null;
+  const c = sq.charCodeAt(0) - 97;
+  const r = sq.charCodeAt(1) - 48;
+  if (c < 0 || c >= 9 || r < 0 || r >= 10) return null;
+  const ch = pos.board[r][c];
+  return ch === ' ' ? null : ch;
+}
+
 export function isOwnPieceAtUciSquare(
   fenOrPlacement: string,
   uciSquare: string,

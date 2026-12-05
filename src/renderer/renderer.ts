@@ -1,27 +1,18 @@
 /**
- * Renderer UI controller — interactive 9x10 Xiangqi SVG board, arrows,
- * Electron <webview> Socket.IO controller, and strategy settings panel.
+ * Renderer UI controller — interactive 9x10 Xiangqi board and clean game panel.
  */
 
 interface EmChessApi {
   getInitialState: () => Promise<AppStatePayload>;
   getWebviewPreloadPath: () => Promise<string>;
   analyzeNow: () => Promise<unknown>;
-  applyManualMove: (uciMove: string) => Promise<{ ok: boolean; error?: string }>;
-  setBoardFen: (fen: string) => Promise<{ ok: boolean }>;
+  applyManualMove: (uciMove: string) => Promise<{ ok: boolean }>;
   newGame: () => Promise<{ ok: boolean }>;
   toggleSide: (redBottom: boolean) => Promise<{ ok: boolean }>;
   updateSettings: (partial: Record<string, unknown>) => Promise<{ ok: boolean }>;
-  selectEngineBinary: () => Promise<{ ok: boolean; path?: string }>;
-  selectNnueFile: () => Promise<{ ok: boolean; path?: string }>;
-  selectBookFile: () => Promise<{ ok: boolean }>;
-  connectSocketIoUrl: (url: string) => Promise<{ ok: boolean }>;
-  disconnectSocketIo: () => Promise<{ ok: boolean }>;
   onStateUpdate: (cb: (data: AppStatePayload) => void) => () => void;
   onPvUpdate: (cb: (data: PvUpdatePayload) => void) => () => void;
   onDecision: (cb: (data: DecisionPayload) => void) => () => void;
-  onFrameLog: (cb: (data: FrameLogPayload) => void) => () => void;
-  onAppLog: (cb: (line: string) => void) => () => void;
 }
 
 interface AppStatePayload {
@@ -29,31 +20,28 @@ interface AppStatePayload {
     phase: string;
     redBottom: boolean;
     myColor: 'w' | 'b';
+    isSpectator: boolean;
     currentFen: string;
     socketConnected: boolean;
     moveHistory: string[];
   };
-  book: { sourceLabel: string; entryCount: number };
-  engine: {
+  system: {
     ready: boolean;
-    nnueActive: boolean;
-    nnueInfo: string | null;
-    lastError: string | null;
-    threads: number;
-    hashMb: number;
-    isAnalyzing: boolean;
+    busy: boolean;
+    thinking: boolean;
   };
   settings: {
+    strengthProfile: 'natural' | 'master' | 'max';
     searchModeKey: string;
+    autoMoveEnabled: boolean;
+    autoChatEnabled: boolean;
+    chatIntensity: 'low' | 'medium' | 'high';
     attackStyleEnabled: boolean;
     openingBookEnabled: boolean;
     cloudBookEnabled: boolean;
     ponderEnabled: boolean;
     autoAnalyzeOnTurn: boolean;
-    threads: number;
-    hashMb: number;
   };
-  socket: { activeUrl: string; localHubPort: number };
   lastDecision: DecisionPayload | null;
 }
 
@@ -61,37 +49,22 @@ interface PvUpdatePayload {
   bestMove: string;
   depth: number;
   scoreText: string;
-  nps: number;
   pvMoves: string[];
 }
 
 interface DecisionPayload {
-  analysis: {
-    bestMove: string;
-    ponderMove: string | null;
-    pvList: Array<{
-      bestMove: string;
-      depth: number;
-      score: { isMate: boolean; score: number };
-      pvMoves: string[];
-    }>;
-  };
-  sourceTag: string;
-  elapsedMs: number;
-  nps: number;
-}
-
-interface FrameLogPayload {
-  timestamp: number;
-  direction: 'IN' | 'OUT';
-  transport: string;
-  summary: string;
-  url: string;
+  bestMove: string;
+  ponderMove: string | null;
+  scoreText: string;
+  depth: number;
+  pvMoves: string[];
 }
 
 interface Window {
   emchess: EmChessApi;
 }
+
+const HOME_URL = 'https://zigavn.com/';
 
 const PIECE_LABELS: Record<string, string> = {
   K: '帥',
@@ -116,28 +89,27 @@ let selectedSquare: string | null = null;
 let bestMoveArrow: string | null = null;
 let ponderMoveArrow: string | null = null;
 
+type WebviewEl = HTMLElement & {
+  src: string;
+  canGoBack: () => boolean;
+  goBack: () => void;
+  reload: () => void;
+  loadURL: (u: string) => void;
+};
+
+let webviewEl: WebviewEl | null = null;
+
 function $(id: string): HTMLElement {
   return document.getElementById(id)!;
 }
 
-function appendLog(line: string): void {
-  const pre = $('log-output');
-  const existing = pre.textContent ? pre.textContent.split('\n') : [];
-  existing.push(line);
-  if (existing.length > 120) existing.splice(0, existing.length - 120);
-  pre.textContent = existing.join('\n');
-  pre.scrollTop = pre.scrollHeight;
-}
-
-function parseBoardGrid(fen: string): string[][] {
-  const placement = fen.trim().split(/\s+/)[0] ?? '';
-  const ranks = placement.split('/');
-  const grid: string[][] = Array.from({ length: 10 }, () => Array(9).fill(' '));
-  if (ranks.length !== 10) return grid;
-  for (let i = 0; i < 10; i++) {
-    const r = 9 - i;
+function parseBoard(fen: string): (string | null)[][] {
+  const placement = fen.trim().split(/\s+/)[0] || '';
+  const rows = placement.split('/');
+  const grid: (string | null)[][] = Array.from({ length: 10 }, () => Array(9).fill(null));
+  for (let r = 0; r < Math.min(10, rows.length); r++) {
     let c = 0;
-    for (const ch of ranks[i]) {
+    for (const ch of rows[r]) {
       if (ch >= '1' && ch <= '9') {
         c += ch.charCodeAt(0) - 48;
       } else if (c < 9) {
@@ -149,231 +121,264 @@ function parseBoardGrid(fen: string): string[][] {
   return grid;
 }
 
-function sqToSvgPoint(col: number, row: number): { x: number; y: number } {
-  const padX = 28;
-  const padY = 28;
-  const cell = 38;
-  const dispCol = redBottom ? col : 8 - col;
-  const dispRow = redBottom ? 9 - row : row;
-  return { x: padX + dispCol * cell, y: padY + dispRow * cell };
+function squareToScreen(file: number, rank: number): { x: number; y: number } {
+  const margin = 24;
+  const step = 38;
+  const col = redBottom ? file : 8 - file;
+  const row = redBottom ? 9 - rank : rank;
+  return { x: margin + col * step, y: margin + row * step };
 }
 
-function drawArrowSvg(uci: string, color: string, markerId: string): string {
+function uciSquareCoords(sq: string): { file: number; rank: number } | null {
+  if (!sq || sq.length < 2) return null;
+  const file = sq.charCodeAt(0) - 97;
+  const rank = sq.charCodeAt(1) - 48;
+  if (file < 0 || file >= 9 || rank < 0 || rank >= 10) return null;
+  return { file, rank };
+}
+
+function buildArrowSvg(uci: string, color: string, markerId: string): string {
   if (!uci || uci.length < 4) return '';
-  const fc = uci.charCodeAt(0) - 97;
-  const fr = uci.charCodeAt(1) - 48;
-  const tc = uci.charCodeAt(2) - 97;
-  const tr = uci.charCodeAt(3) - 48;
-  if (fc < 0 || fc > 8 || fr < 0 || fr > 9 || tc < 0 || tc > 8 || tr < 0 || tr > 9) return '';
-  const p1 = sqToSvgPoint(fc, fr);
-  const p2 = sqToSvgPoint(tc, tr);
-  return `<line x1="${p1.x}" y1="${p1.y}" x2="${p2.x}" y2="${p2.y}" stroke="${color}" stroke-width="5" stroke-linecap="round" stroke-opacity="0.88" marker-end="url(#${markerId})" />`;
+  const from = uciSquareCoords(uci.slice(0, 2));
+  const to = uciSquareCoords(uci.slice(2, 4));
+  if (!from || !to) return '';
+  const p1 = squareToScreen(from.file, from.rank);
+  const p2 = squareToScreen(to.file, to.rank);
+  const dx = p2.x - p1.x;
+  const dy = p2.y - p1.y;
+  const dist = Math.hypot(dx, dy) || 1;
+  const ex = p2.x - (dx / dist) * 14;
+  const ey = p2.y - (dy / dist) * 14;
+  return `<line x1="${p1.x}" y1="${p1.y}" x2="${ex}" y2="${ey}" stroke="${color}" stroke-width="5" stroke-linecap="round" opacity="0.88" marker-end="url(#${markerId})" />`;
 }
 
 function renderBoard(): void {
-  const grid = parseBoardGrid(currentFen);
-  const padX = 28;
-  const padY = 28;
-  const cell = 38;
-  const w = padX * 2 + cell * 8;
-  const h = padY * 2 + cell * 9;
+  const container = $('xiangqi-board');
+  const grid = parseBoard(currentFen);
+  const W = 352;
+  const H = 390;
+  const margin = 24;
+  const step = 38;
 
   let lines = '';
   for (let r = 0; r < 10; r++) {
-    const y = padY + r * cell;
-    lines += `<line x1="${padX}" y1="${y}" x2="${padX + cell * 8}" y2="${y}" stroke="#7c5b34" stroke-width="1.2"/>`;
+    const y = margin + r * step;
+    lines += `<line x1="${margin}" y1="${y}" x2="${margin + 8 * step}" y2="${y}" stroke="#5b3e24" stroke-width="1.2"/>`;
   }
   for (let c = 0; c < 9; c++) {
-    const x = padX + c * cell;
+    const x = margin + c * step;
     if (c === 0 || c === 8) {
-      lines += `<line x1="${x}" y1="${padY}" x2="${x}" y2="${padY + cell * 9}" stroke="#7c5b34" stroke-width="1.4"/>`;
+      lines += `<line x1="${x}" y1="${margin}" x2="${x}" y2="${margin + 9 * step}" stroke="#5b3e24" stroke-width="1.4"/>`;
     } else {
-      lines += `<line x1="${x}" y1="${padY}" x2="${x}" y2="${padY + cell * 4}" stroke="#7c5b34" stroke-width="1.2"/>`;
-      lines += `<line x1="${x}" y1="${padY + cell * 5}" x2="${x}" y2="${padY + cell * 9}" stroke="#7c5b34" stroke-width="1.2"/>`;
+      lines += `<line x1="${x}" y1="${margin}" x2="${x}" y2="${margin + 4 * step}" stroke="#5b3e24" stroke-width="1.2"/>`;
+      lines += `<line x1="${x}" y1="${margin + 5 * step}" x2="${x}" y2="${margin + 9 * step}" stroke="#5b3e24" stroke-width="1.2"/>`;
     }
   }
-  // Palace diagonals
-  lines += `<line x1="${padX + cell * 3}" y1="${padY}" x2="${padX + cell * 5}" y2="${padY + cell * 2}" stroke="#7c5b34" stroke-width="1.1"/>`;
-  lines += `<line x1="${padX + cell * 5}" y1="${padY}" x2="${padX + cell * 3}" y2="${padY + cell * 2}" stroke="#7c5b34" stroke-width="1.1"/>`;
-  lines += `<line x1="${padX + cell * 3}" y1="${padY + cell * 7}" x2="${padX + cell * 5}" y2="${padY + cell * 9}" stroke="#7c5b34" stroke-width="1.1"/>`;
-  lines += `<line x1="${padX + cell * 5}" y1="${padY + cell * 7}" x2="${padX + cell * 3}" y2="${padY + cell * 9}" stroke="#7c5b34" stroke-width="1.1"/>`;
 
-  const riverY = padY + cell * 4.65;
-  const river = `
-    <text x="${padX + cell * 2}" y="${riverY}" text-anchor="middle" fill="#6b4c28" font-size="16" font-weight="600">楚 河</text>
-    <text x="${padX + cell * 6}" y="${riverY}" text-anchor="middle" fill="#6b4c28" font-size="16" font-weight="600">漢 界</text>
-  `;
+  lines += `<line x1="${margin + 3 * step}" y1="${margin}" x2="${margin + 5 * step}" y2="${margin + 2 * step}" stroke="#5b3e24" stroke-width="1.1"/>`;
+  lines += `<line x1="${margin + 5 * step}" y1="${margin}" x2="${margin + 3 * step}" y2="${margin + 2 * step}" stroke="#5b3e24" stroke-width="1.1"/>`;
+  lines += `<line x1="${margin + 3 * step}" y1="${margin + 7 * step}" x2="${margin + 5 * step}" y2="${margin + 9 * step}" stroke="#5b3e24" stroke-width="1.1"/>`;
+  lines += `<line x1="${margin + 5 * step}" y1="${margin + 7 * step}" x2="${margin + 3 * step}" y2="${margin + 9 * step}" stroke="#5b3e24" stroke-width="1.1"/>`;
 
-  let pieces = '';
-  for (let r = 0; r < 10; r++) {
-    for (let c = 0; c < 9; c++) {
-      const sq = String.fromCharCode(97 + c) + r;
-      const pt = sqToSvgPoint(c, r);
-      const ch = grid[r][c];
-      const isSelected = selectedSquare === sq;
+  const riverY = margin + 4.5 * step + 5;
+  const riverText = `<text x="${margin + 2 * step}" y="${riverY}" text-anchor="middle" font-size="16" fill="#7c5431" font-family="serif">楚 河</text>
+    <text x="${margin + 6 * step}" y="${riverY}" text-anchor="middle" font-size="16" fill="#7c5431" font-family="serif">漢 界</text>`;
 
-      if (ch !== ' ') {
-        const isRed = ch === ch.toUpperCase();
-        const fill = isRed ? '#fef2f2' : '#f1f5f9';
+  let piecesSvg = '';
+  for (let fenRow = 0; fenRow < 10; fenRow++) {
+    const rank = 9 - fenRow;
+    for (let file = 0; file < 9; file++) {
+      const sqName = String.fromCharCode(97 + file) + String(rank);
+      const { x, y } = squareToScreen(file, rank);
+      const piece = grid[fenRow][file];
+      const isSelected = selectedSquare === sqName;
+
+      if (piece) {
+        const isRed = piece === piece.toUpperCase();
+        const fill = isRed ? '#fef3c7' : '#f1f5f9';
         const stroke = isSelected ? '#3b82f6' : isRed ? '#b91c1c' : '#1e293b';
         const textColor = isRed ? '#b91c1c' : '#0f172a';
-        pieces += `
-          <g class="sq-hit" data-sq="${sq}" style="cursor:pointer">
-            <circle cx="${pt.x}" cy="${pt.y}" r="16" fill="${fill}" stroke="${stroke}" stroke-width="${isSelected ? 3 : 2}" />
-            <text x="${pt.x}" y="${pt.y + 6}" text-anchor="middle" fill="${textColor}" font-size="17" font-weight="700">${PIECE_LABELS[ch] ?? ch}</text>
+        const label = PIECE_LABELS[piece] || piece;
+        piecesSvg += `
+          <g class="sq-hit" data-sq="${sqName}" style="cursor:pointer">
+            <circle cx="${x}" cy="${y}" r="16" fill="${fill}" stroke="${stroke}" stroke-width="${isSelected ? 3 : 2}" />
+            <circle cx="${x}" cy="${y}" r="13" fill="none" stroke="${stroke}" stroke-width="0.7" opacity="0.55" />
+            <text x="${x}" y="${y + 5}" text-anchor="middle" font-size="15" font-weight="700" fill="${textColor}" font-family="serif">${label}</text>
           </g>`;
       } else {
-        pieces += `<circle class="sq-hit" data-sq="${sq}" cx="${pt.x}" cy="${pt.y}" r="14" fill="transparent" style="cursor:pointer" />`;
+        piecesSvg += `<circle class="sq-hit" data-sq="${sqName}" cx="${x}" cy="${y}" r="14" fill="transparent" style="cursor:pointer" />`;
       }
     }
   }
 
-  const arrows =
-    (ponderMoveArrow ? drawArrowSvg(ponderMoveArrow, '#38bdf8', 'arrow-ponder') : '') +
-    (bestMoveArrow ? drawArrowSvg(bestMoveArrow, '#22c55e', 'arrow-best') : '');
+  let arrows = '';
+  if (ponderMoveArrow) {
+    arrows += buildArrowSvg(ponderMoveArrow, '#38bdf8', 'arrow-ponder');
+  }
+  if (bestMoveArrow) {
+    arrows += buildArrowSvg(bestMoveArrow, '#f59e0b', 'arrow-best');
+  }
 
-  const svg = `
-    <svg viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">
+  container.innerHTML = `
+    <svg viewBox="0 0 ${W} ${H}" xmlns="http://www.w3.org/2000/svg">
       <defs>
-        <marker id="arrow-best" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#22c55e" />
+        <marker id="arrow-best" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto">
+          <path d="M0,0 L6,3 L0,6 Z" fill="#f59e0b" />
         </marker>
-        <marker id="arrow-ponder" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="5" markerHeight="5" orient="auto-start-reverse">
-          <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+        <marker id="arrow-ponder" markerWidth="6" markerHeight="6" refX="3" refY="3" orient="auto">
+          <path d="M0,0 L6,3 L0,6 Z" fill="#38bdf8" />
         </marker>
       </defs>
-      <rect x="0" y="0" width="${w}" height="${h}" rx="8" fill="#e7c697" />
+      <rect x="0" y="0" width="${W}" height="${H}" rx="8" fill="#dfb982" stroke="#8d6438" stroke-width="2"/>
       ${lines}
-      ${river}
-      ${pieces}
+      ${riverText}
+      ${piecesSvg}
       ${arrows}
     </svg>`;
 
-  const host = $('xiangqi-board');
-  host.innerHTML = svg;
-
-  host.querySelectorAll('.sq-hit').forEach((el) => {
-    el.addEventListener('click', async () => {
-      const sq = (el as HTMLElement).dataset.sq ?? null;
+  container.querySelectorAll('.sq-hit').forEach((el) => {
+    el.addEventListener('click', () => {
+      const sq = (el as HTMLElement).dataset.sq;
       if (!sq) return;
-      if (!selectedSquare) {
-        selectedSquare = sq;
-        renderBoard();
-      } else if (selectedSquare === sq) {
-        selectedSquare = null;
-        renderBoard();
-      } else {
-        const uci = selectedSquare + sq;
-        selectedSquare = null;
-        const res = await window.emchess.applyManualMove(uci);
-        if (!res.ok && res.error) {
-          appendLog(`[Board] ${res.error}`);
-        }
-        renderBoard();
-      }
+      void handleSquareClick(sq);
     });
   });
 }
 
-function applyStateToUi(data: AppStatePayload): void {
-  currentFen = data.match.currentFen;
-  redBottom = data.match.redBottom;
-
-  const pillEngine = $('pill-engine');
-  pillEngine.textContent = data.engine.ready
-    ? `Pikafish: OK (${data.engine.threads}T / ${data.engine.hashMb}MB)`
-    : 'Pikafish: Chưa sẵn sàng';
-  pillEngine.className = `pill ${data.engine.ready ? 'pill-ok' : 'pill-warn'}`;
-
-  const pillNnue = $('pill-nnue');
-  pillNnue.textContent = data.engine.nnueActive ? 'NNUE: Active' : 'NNUE: Chưa nạp';
-  pillNnue.className = `pill ${data.engine.nnueActive ? 'pill-ok' : 'pill-muted'}`;
-
-  const pillBook = $('pill-book');
-  pillBook.textContent = `Book: ${data.book.entryCount.toLocaleString()} thế`;
-  pillBook.className = `pill ${data.book.entryCount > 0 ? 'pill-ok' : 'pill-muted'}`;
-
-  const pillSocket = $('pill-socket');
-  pillSocket.textContent = data.match.socketConnected
-    ? `Socket.IO: Connected (${data.match.phase})`
-    : `Socket.IO: ${data.match.phase}`;
-  pillSocket.className = `pill ${data.match.socketConnected ? 'pill-ok' : 'pill-muted'}`;
-
-  $('hub-info').textContent = data.socket.localHubPort
-    ? `Hub: 127.0.0.1:${data.socket.localHubPort}`
-    : 'Hub: Off';
-
-  $('btn-flip-side').textContent = `Đang cầm: ${redBottom ? 'Đỏ' : 'Đen'}`;
-  ($('sel-mode') as HTMLSelectElement).value = data.settings.searchModeKey;
-  ($('num-threads') as HTMLInputElement).value = String(data.settings.threads);
-  ($('sel-hash') as HTMLSelectElement).value = String(data.settings.hashMb);
-  ($('chk-attack') as HTMLInputElement).checked = data.settings.attackStyleEnabled;
-  ($('chk-book') as HTMLInputElement).checked = data.settings.openingBookEnabled;
-  ($('chk-cloud') as HTMLInputElement).checked = data.settings.cloudBookEnabled;
-  ($('chk-ponder') as HTMLInputElement).checked = data.settings.ponderEnabled;
-  ($('chk-auto') as HTMLInputElement).checked = data.settings.autoAnalyzeOnTurn;
-
-  if (data.lastDecision) {
-    renderDecision(data.lastDecision);
+async function handleSquareClick(sq: string): Promise<void> {
+  if (!selectedSquare) {
+    selectedSquare = sq;
+    renderBoard();
+    return;
+  }
+  if (selectedSquare === sq) {
+    selectedSquare = null;
+    renderBoard();
+    return;
+  }
+  const uci = selectedSquare + sq;
+  selectedSquare = null;
+  const res = await window.emchess.applyManualMove(uci);
+  if (!res.ok) {
+    selectedSquare = sq;
   }
   renderBoard();
 }
 
-function renderDecision(decision: DecisionPayload): void {
-  bestMoveArrow = decision.analysis.bestMove || null;
-  ponderMoveArrow = decision.analysis.ponderMove || null;
+function formatPhaseLabel(phase: string, isSpectator: boolean, thinking: boolean): string {
+  if (isSpectator) return 'Khán giả';
+  if (thinking) return 'Đang suy nghĩ...';
+  switch (phase) {
+    case 'PLAYING_OUR_TURN':
+      return 'Lượt của bạn';
+    case 'WAITING_OPPONENT':
+      return 'Đợi đối thủ';
+    case 'WAITING_READY':
+      return 'Chờ sẵn sàng';
+    case 'RECONNECTING':
+      return 'Đang kết nối lại';
+    case 'IN_LOBBY':
+      return 'Ngoài sảnh';
+    default:
+      return 'Chờ ván mới';
+  }
+}
 
-  $('hud-best-move').textContent = decision.analysis.bestMove || '--';
-  $('hud-source-tag').textContent = decision.sourceTag || 'IDLE';
-  $('hud-time').textContent = `${decision.elapsedMs}ms`;
-  $('hud-nps').textContent = decision.nps.toLocaleString();
+function applyState(state: AppStatePayload): void {
+  currentFen = state.match.currentFen;
+  redBottom = state.match.redBottom;
 
-  const pv1 = decision.analysis.pvList[0];
-  if (pv1) {
-    $('hud-depth').textContent = String(pv1.depth);
-    const sc = pv1.score;
-    $('hud-eval').textContent = sc.isMate
-      ? sc.score > 0
-        ? `+M${sc.score}`
-        : `-M${Math.abs(sc.score)}`
-      : `${sc.score >= 0 ? '+' : ''}${sc.score}cp`;
-    $('hud-pv-line').textContent = pv1.pvMoves.join(' ');
+  const pillSys = $('pill-system');
+  pillSys.textContent = state.system.ready ? 'Hệ thống: Sẵn sàng' : 'Hệ thống: Đang khởi tạo';
+  pillSys.className = `pill ${state.system.ready ? 'pill-ok' : 'pill-warn'}`;
+
+  const pillSync = $('pill-sync');
+  pillSync.textContent = state.match.socketConnected ? 'Đồng bộ: Đã kết nối' : 'Đồng bộ: Chờ kết nối';
+  pillSync.className = `pill ${state.match.socketConnected ? 'pill-ok' : 'pill-muted'}`;
+
+  const pillRole = $('pill-role');
+  if (state.match.isSpectator) {
+    pillRole.textContent = 'Vai trò: Khán giả (Đã khóa)';
+    pillRole.className = 'pill pill-warn';
+  } else if (state.match.socketConnected) {
+    pillRole.textContent = `Vai trò: Cầm ${state.match.redBottom ? 'Đỏ' : 'Đen'}`;
+    pillRole.className = 'pill pill-ok';
+  } else {
+    pillRole.textContent = 'Vai trò: Chờ vào bàn';
+    pillRole.className = 'pill pill-muted';
+  }
+
+  $('hud-phase-badge').textContent = formatPhaseLabel(
+    state.match.phase,
+    state.match.isSpectator,
+    state.system.thinking
+  );
+
+  $('btn-flip-side').textContent = state.match.redBottom ? 'Cầm: Đỏ' : 'Cầm: Đen';
+
+  // Sync settings controls
+  ($('sel-strength') as HTMLSelectElement).value = state.settings.strengthProfile;
+  ($('sel-mode') as HTMLSelectElement).value = state.settings.searchModeKey;
+
+  const chkAutoMove = $('chk-automove') as HTMLInputElement;
+  const chkAutoChat = $('chk-autochat') as HTMLInputElement;
+  const selChatLevel = $('sel-chat-level') as HTMLSelectElement;
+
+  chkAutoMove.checked = state.settings.autoMoveEnabled;
+  chkAutoChat.checked = state.settings.autoChatEnabled;
+  selChatLevel.value = state.settings.chatIntensity;
+
+  chkAutoMove.disabled = state.match.isSpectator;
+  chkAutoChat.disabled = state.match.isSpectator;
+  selChatLevel.disabled = state.match.isSpectator || !state.settings.autoChatEnabled;
+  $('badge-spectator-lock').classList.toggle('hidden', !state.match.isSpectator);
+
+  ($('chk-attack') as HTMLInputElement).checked = state.settings.attackStyleEnabled;
+  ($('chk-book') as HTMLInputElement).checked = state.settings.openingBookEnabled;
+  ($('chk-cloud') as HTMLInputElement).checked = state.settings.cloudBookEnabled;
+  ($('chk-ponder') as HTMLInputElement).checked = state.settings.ponderEnabled;
+  ($('chk-auto') as HTMLInputElement).checked = state.settings.autoAnalyzeOnTurn;
+
+  if (state.lastDecision) {
+    applyDecision(state.lastDecision);
   }
   renderBoard();
 }
 
-async function bootstrap(): Promise<void> {
-  const preloadUrl = await window.emchess.getWebviewPreloadPath();
+function applyDecision(decision: DecisionPayload): void {
+  bestMoveArrow = decision.bestMove || null;
+  ponderMoveArrow = decision.ponderMove || null;
+  $('hud-best-move').textContent = decision.bestMove || '--';
+  $('hud-eval').textContent = decision.scoreText || '--';
+  $('hud-depth').textContent = String(decision.depth || 0);
+  $('hud-pv-line').textContent = (decision.pvMoves || []).slice(0, 6).join(' ') || '--';
+  renderBoard();
+}
+
+function setupWebView(preloadUrl: string): void {
   const host = $('webview-host');
-  const wv = document.createElement('webview') as HTMLElement & {
-    src: string;
-    preload: string;
-    goBack: () => void;
-    reload: () => void;
-    openDevTools: () => void;
-  };
+  const wv = document.createElement('webview') as WebviewEl;
   wv.setAttribute('preload', preloadUrl);
-  wv.setAttribute('src', ($('input-wv-url') as HTMLInputElement).value);
-  wv.setAttribute('partition', 'persist:emchess_webview');
+  wv.setAttribute('allowpopups', 'true');
+  wv.setAttribute('partition', 'persist:emchess');
+  wv.src = HOME_URL;
+  host.innerHTML = '';
   host.appendChild(wv);
+  webviewEl = wv;
+}
 
-  $('btn-wv-go').addEventListener('click', () => {
-    let url = ($('input-wv-url') as HTMLInputElement).value.trim();
-    if (!url) return;
-    if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-    wv.src = url;
+function wireUiEvents(): void {
+  $('btn-wv-back').addEventListener('click', () => {
+    if (webviewEl?.canGoBack()) webviewEl.goBack();
   });
-  $('btn-wv-back').addEventListener('click', () => wv.goBack());
-  $('btn-wv-reload').addEventListener('click', () => wv.reload());
-  $('btn-wv-devtools').addEventListener('click', () => wv.openDevTools());
-
-  $('btn-sio-connect').addEventListener('click', async () => {
-    const url = ($('input-sio-url') as HTMLInputElement).value.trim();
-    if (!url) return;
-    await window.emchess.connectSocketIoUrl(url);
+  $('btn-wv-reload').addEventListener('click', () => webviewEl?.reload());
+  $('btn-wv-home').addEventListener('click', () => {
+    webviewEl?.loadURL(HOME_URL);
   });
 
-  $('btn-analyze').addEventListener('click', () => void window.emchess.analyzeNow());
+  $('btn-analyze').addEventListener('click', () => {
+    void window.emchess.analyzeNow();
+  });
   $('btn-new-game').addEventListener('click', () => {
     bestMoveArrow = null;
     ponderMoveArrow = null;
@@ -385,9 +390,11 @@ async function bootstrap(): Promise<void> {
 
   const pushSettings = () => {
     void window.emchess.updateSettings({
+      strengthProfile: ($('sel-strength') as HTMLSelectElement).value,
       searchModeKey: ($('sel-mode') as HTMLSelectElement).value,
-      threads: Number.parseInt(($('num-threads') as HTMLInputElement).value, 10) || 2,
-      hashMb: Number.parseInt(($('sel-hash') as HTMLSelectElement).value, 10) || 128,
+      autoMoveEnabled: ($('chk-automove') as HTMLInputElement).checked,
+      autoChatEnabled: ($('chk-autochat') as HTMLInputElement).checked,
+      chatIntensity: ($('sel-chat-level') as HTMLSelectElement).value,
       attackStyleEnabled: ($('chk-attack') as HTMLInputElement).checked,
       openingBookEnabled: ($('chk-book') as HTMLInputElement).checked,
       cloudBookEnabled: ($('chk-cloud') as HTMLInputElement).checked,
@@ -396,35 +403,58 @@ async function bootstrap(): Promise<void> {
     });
   };
 
-  ['sel-mode', 'num-threads', 'sel-hash', 'chk-attack', 'chk-book', 'chk-cloud', 'chk-ponder', 'chk-auto'].forEach(
-    (id) => $(id).addEventListener('change', pushSettings)
-  );
-
-  $('btn-pick-engine').addEventListener('click', () => void window.emchess.selectEngineBinary());
-  $('btn-pick-nnue').addEventListener('click', () => void window.emchess.selectNnueFile());
-  $('btn-pick-book').addEventListener('click', () => void window.emchess.selectBookFile());
-  $('btn-clear-log').addEventListener('click', () => {
-    $('log-output').textContent = '';
+  [
+    'sel-strength',
+    'sel-mode',
+    'chk-automove',
+    'chk-autochat',
+    'sel-chat-level',
+    'chk-attack',
+    'chk-book',
+    'chk-cloud',
+    'chk-ponder',
+    'chk-auto',
+  ].forEach((id) => {
+    $(id).addEventListener('change', pushSettings);
   });
 
-  window.emchess.onStateUpdate(applyStateToUi);
-  window.emchess.onDecision(renderDecision);
+  // Block inspect / view-source shortcuts inside renderer
+  window.addEventListener(
+    'keydown',
+    (e: KeyboardEvent) => {
+      const k = e.key.toLowerCase();
+      if (
+        k === 'f12' ||
+        (e.ctrlKey && e.shiftKey && (k === 'i' || k === 'j' || k === 'c')) ||
+        (e.ctrlKey && k === 'u')
+      ) {
+        e.preventDefault();
+      }
+    },
+    true
+  );
+  window.addEventListener('contextmenu', (e: MouseEvent) => e.preventDefault(), true);
+}
+
+async function bootstrap(): Promise<void> {
+  wireUiEvents();
+  const [preloadUrl, initState] = await Promise.all([
+    window.emchess.getWebviewPreloadPath(),
+    window.emchess.getInitialState(),
+  ]);
+  setupWebView(preloadUrl);
+  applyState(initState);
+
+  window.emchess.onStateUpdate((st) => applyState(st));
   window.emchess.onPvUpdate((pv) => {
-    bestMoveArrow = pv.bestMove;
-    $('hud-best-move').textContent = pv.bestMove;
-    $('hud-depth').textContent = String(pv.depth);
-    $('hud-eval').textContent = pv.scoreText;
-    $('hud-nps').textContent = pv.nps.toLocaleString();
-    $('hud-pv-line').textContent = pv.pvMoves.join(' ');
+    bestMoveArrow = pv.bestMove || bestMoveArrow;
+    $('hud-best-move').textContent = pv.bestMove || '--';
+    $('hud-eval').textContent = pv.scoreText || '--';
+    $('hud-depth').textContent = String(pv.depth || 0);
+    $('hud-pv-line').textContent = (pv.pvMoves || []).slice(0, 6).join(' ') || '--';
     renderBoard();
   });
-  window.emchess.onFrameLog((frame) => {
-    appendLog(`[${frame.transport.toUpperCase()} ${frame.direction}] ${frame.summary}`);
-  });
-  window.emchess.onAppLog(appendLog);
-
-  const init = await window.emchess.getInitialState();
-  applyStateToUi(init);
+  window.emchess.onDecision((dec) => applyDecision(dec));
 }
 
 void bootstrap();

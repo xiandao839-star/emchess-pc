@@ -14,6 +14,11 @@
  */
 
 import { CloudBookPrefetcher } from './cloudBook';
+import {
+  applyHumanizedMoveSelection,
+  shouldUseMultiPvForHumanizer,
+  StrengthProfile,
+} from './humanizer';
 import { MatchStore } from './matchStore';
 import {
   computeEcoPonderBudget,
@@ -54,6 +59,7 @@ import {
 
 export interface DecisionSettings {
   searchMode: SearchModeSpec;
+  strengthProfile?: StrengthProfile;
   attackStyleEnabled: boolean;
   openingBookEnabled: boolean;
   cloudBookEnabled: boolean;
@@ -403,6 +409,16 @@ export class MoveDecisionEngine {
       mySideIsRed
     );
 
+    const strengthProfile: StrengthProfile = settings.strengthProfile ?? 'max';
+    const humanizerMultiPv = shouldUseMultiPvForHumanizer(
+      strengthProfile,
+      placement,
+      mySideIsRed,
+      ply
+    )
+      ? 3
+      : null;
+
     const searchStart = Date.now();
     let result = await this.engine.analyzePosition({
       fen: safeArgs.baseFen,
@@ -410,6 +426,7 @@ export class MoveDecisionEngine {
       movetimeMs: budget.maxBudgetMs,
       depth: mode.depth,
       hardTimeoutMs,
+      multiPvOverride: humanizerMultiPv,
       fallbackFen: fen,
       baseTargetMs: budget.baseTargetMs,
       pieceCount,
@@ -440,6 +457,7 @@ export class MoveDecisionEngine {
         movetimeMs: budget.maxBudgetMs,
         depth: mode.depth,
         hardTimeoutMs,
+        multiPvOverride: humanizerMultiPv,
         fallbackFen: fen,
         baseTargetMs: budget.baseTargetMs,
         pieceCount,
@@ -457,6 +475,7 @@ export class MoveDecisionEngine {
           movetimeMs: budget.maxBudgetMs,
           depth: mode.depth,
           hardTimeoutMs,
+          multiPvOverride: humanizerMultiPv,
           fallbackFen: fen,
           baseTargetMs: budget.baseTargetMs,
           pieceCount,
@@ -513,6 +532,31 @@ export class MoveDecisionEngine {
       }
     }
 
+    // 8. Humanized Strength selection (Natural / Master mode via MultiPV)
+    let sourceTag = result.stopReason.trim() || 'NORM';
+    if (strengthProfile !== 'max' && result.bestMove.length >= 4 && sourceTag !== 'ANTI_REP') {
+      const humanized = applyHumanizedMoveSelection({
+        fen: placement,
+        mySideIsRed,
+        ply,
+        profile: strengthProfile,
+        analysis: result,
+        sourceTag,
+      });
+      if (
+        humanized.wasHumanized &&
+        humanized.chosenMove.length >= 4 &&
+        isLegalMoveStrict(placement, humanized.chosenMove, mySideIsRed)
+      ) {
+        result = {
+          ...result,
+          bestMove: humanized.chosenMove,
+          ponderMove: humanized.chosenPv?.pvMoves[1] ?? result.ponderMove,
+        };
+        sourceTag = 'NATURAL';
+      }
+    }
+
     const finalPv = result.pvList[0] ?? null;
     if (finalPv?.score) {
       if (finalPv.score.isMate) {
@@ -525,7 +569,6 @@ export class MoveDecisionEngine {
     }
 
     const totalElapsed = Math.max(Date.now() - searchStart, result.searchElapsedMs);
-    const sourceTag = result.stopReason.trim() || 'NORM';
 
     return {
       analysis: result,

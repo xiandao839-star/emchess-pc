@@ -1,21 +1,35 @@
 /**
- * SocketIoBridge — PC WebView Socket.IO / WebSocket bridge (NO VPN!).
+ * SocketIoBridge — 100% Native WebSocket Bridge (NO VPN, NO DOM click simulation).
  *
- * Receives real-time Socket.IO & WebSocket frames intercepted directly inside
- * the Electron WebView preload script AND optionally hosts/connects a standard
- * Socket.IO server/client (`socket.io` / `socket.io-client`) on localhost so
- * external scripts or custom web clients can also exchange board/move events.
+ * - Captures IN/OUT WebSocket & Socket.IO frames from the embedded WebView preload hook.
+ * - Automatically learns outgoing move & chat packet templates (binary or JSON/Socket.IO).
+ * - Automatically detects player side (Red/Black) and Spectator mode.
+ * - Encodes outgoing move & chat packets for direct ws.send() injection.
  */
 
 import { EventEmitter } from 'events';
-import * as http from 'http';
-import { Server as SocketIoServer } from 'socket.io';
-import { io as createSocketIoClient, Socket as ClientSocket } from 'socket.io-client';
 import { MatchStore } from '../core/matchStore';
-import { applyMove, extractTurnChar, isCaptureMove, isLegalMoveStrict } from '../core/xiangqiRules';
+import { STARTPOS_FEN } from '../core/types';
 import {
+  applyMove,
+  extractPlacement,
+  extractTurnChar,
+  isCaptureMove,
+  isLegalMoveStrict,
+} from '../core/xiangqiRules';
+import {
+  captureBinaryChatTemplate,
+  captureBinaryMoveTemplate,
+  CapturedChatTemplate,
+  CapturedMoveTemplate,
+  captureTextChatTemplate,
+  captureTextMoveTemplate,
   decodeBinaryZigaFrame,
   decodeSocketIoTextFrame,
+  EncodedWsPayload,
+  encodeOutgoingChatPacket,
+  encodeOutgoingMovePacket,
+  GameResultKind,
   ZigaEvent,
 } from './zigaProtocol';
 
@@ -27,22 +41,16 @@ export interface WebViewFrameMessage {
   text?: string;
   base64?: string;
   timestamp: number;
-}
-
-export interface DecodedFrameLog {
-  timestamp: number;
-  direction: 'IN' | 'OUT';
-  transport: string;
-  summary: string;
-  url: string;
+  injected?: boolean;
 }
 
 export class SocketIoWebViewBridge extends EventEmitter {
-  private localServer: http.Server | null = null;
-  private ioServer: SocketIoServer | null = null;
-  private clientSocket: ClientSocket | null = null;
   private rotated180 = false;
-  private activeWebViewSocketUrl = '';
+  private activeSocketConnected = false;
+  private moveTemplate: CapturedMoveTemplate | null = null;
+  private chatTemplate: CapturedChatTemplate | null = null;
+  private knownUserId: string | null = null;
+  private lastOpponentTurnStartMs = 0;
 
   constructor(private readonly store: MatchStore) {
     super();
@@ -52,144 +60,93 @@ export class SocketIoWebViewBridge extends EventEmitter {
     this.rotated180 = rotated;
   }
 
-  public getActiveUrl(): string {
-    return this.activeWebViewSocketUrl;
+  public isRotated180(): boolean {
+    return this.rotated180;
   }
 
-  /**
-   * Starts an optional local Socket.IO hub (default port 18091) so external
-   * clients or companion views can push/subscribe to live EM Chess events.
-   */
-  public startLocalSocketIoHub(port = 18091): Promise<number> {
-    return new Promise((resolve) => {
-      if (this.ioServer) {
-        resolve(port);
-        return;
-      }
-      const server = http.createServer();
-      const io = new SocketIoServer(server, {
-        cors: { origin: '*' },
-      });
-
-      io.on('connection', (socket) => {
-        this.emit('log', `[Socket.IO Hub] Client connected: ${socket.id}`);
-        this.store.dispatch({ type: 'ConnectionChanged', socketConnected: true, reconnecting: false });
-
-        socket.onAny((eventName: string, payload: unknown) => {
-          const text = `42${JSON.stringify([eventName, payload])}`;
-          this.handleWebViewFrame({
-            direction: 'IN',
-            url: `socketio://hub/${socket.id}`,
-            transport: 'socketio',
-            isBinary: false,
-            text,
-            timestamp: Date.now(),
-          });
-        });
-
-        socket.on('disconnect', () => {
-          this.emit('log', `[Socket.IO Hub] Client disconnected: ${socket.id}`);
-        });
-      });
-
-      server.on('error', (err) => {
-        this.emit('log', `[Socket.IO Hub] Port ${port} unavailable (${err.message}), skipping hub`);
-        resolve(0);
-      });
-
-      server.listen(port, '127.0.0.1', () => {
-        this.localServer = server;
-        this.ioServer = io;
-        this.emit('log', `[Socket.IO Hub] Listening on http://127.0.0.1:${port}`);
-        resolve(port);
-      });
-    });
+  public isConnected(): boolean {
+    return this.activeSocketConnected;
   }
 
-  /**
-   * Connects directly as a Socket.IO client to a user-provided Socket.IO URL (optional).
-   */
-  public connectExternalSocketIo(url: string): void {
-    this.disconnectExternalSocketIo();
-    const sock = createSocketIoClient(url, {
-      transports: ['websocket', 'polling'],
-      reconnection: true,
-    });
-    this.clientSocket = sock;
-
-    sock.on('connect', () => {
-      this.activeWebViewSocketUrl = url;
-      this.store.dispatch({ type: 'ConnectionChanged', socketConnected: true, reconnecting: false });
-      this.emit('log', `[Socket.IO Client] Connected to ${url}`);
-    });
-
-    sock.on('disconnect', (reason) => {
-      this.store.dispatch({
-        type: 'ConnectionChanged',
-        socketConnected: false,
-        reconnecting: this.store.getState().matchActive,
-      });
-      this.emit('log', `[Socket.IO Client] Disconnected (${reason})`);
-    });
-
-    sock.onAny((eventName: string, payload: unknown) => {
-      const text = `42${JSON.stringify([eventName, payload])}`;
-      this.handleWebViewFrame({
-        direction: 'IN',
-        url,
-        transport: 'socketio',
-        isBinary: false,
-        text,
-        timestamp: Date.now(),
-      });
-    });
+  public hasCapturedMoveTemplate(): boolean {
+    return this.moveTemplate !== null;
   }
 
-  public disconnectExternalSocketIo(): void {
-    if (this.clientSocket) {
-      this.clientSocket.disconnect();
-      this.clientSocket = null;
-    }
+  public hasCapturedChatTemplate(): boolean {
+    return this.chatTemplate !== null;
   }
 
-  public broadcastAnalysis(payload: unknown): void {
-    this.ioServer?.emit('emchess:analysis', payload);
+  public getOpponentTurnStartMs(): number {
+    return this.lastOpponentTurnStartMs;
   }
 
-  public onWebViewSocketOpen(url: string): void {
-    this.activeWebViewSocketUrl = url;
+  public markOpponentTurnStarted(nowMs = Date.now()): void {
+    this.lastOpponentTurnStartMs = nowMs;
+  }
+
+  public clearOpponentTurnTimer(): void {
+    this.lastOpponentTurnStartMs = 0;
+  }
+
+  public onWebViewSocketOpen(): void {
+    this.activeSocketConnected = true;
     this.store.dispatch({ type: 'ConnectionChanged', socketConnected: true, reconnecting: false });
-    this.emit('log', `[WebView Socket] Connected: ${url}`);
   }
 
-  public onWebViewSocketClose(url: string): void {
-    if (this.activeWebViewSocketUrl === url) {
-      this.activeWebViewSocketUrl = '';
-    }
+  public onWebViewSocketClose(): void {
+    this.activeSocketConnected = false;
     const active = this.store.getState().matchActive;
     this.store.dispatch({
       type: 'ConnectionChanged',
       socketConnected: false,
       reconnecting: active,
     });
-    this.emit('log', `[WebView Socket] Closed: ${url}`);
   }
 
   /**
-   * Entry point for every WebSocket / Socket.IO frame captured inside the Electron WebView.
+   * Builds a live WebSocket move packet matching the active session's captured wire template
+   * (or standard Ziga binary CMD_MOVE=28 wire format).
+   */
+  public buildMovePayload(uciMove: string): EncodedWsPayload | null {
+    const state = this.store.getState();
+    return encodeOutgoingMovePacket(uciMove, state.redBottom, this.rotated180, this.moveTemplate);
+  }
+
+  /**
+   * Builds a live WebSocket chat packet matching the active session's captured chat template
+   * (or standard Ziga binary CMD_CHAT_OUT_17=23 wire format).
+   */
+  public buildChatPayload(messageText: string): EncodedWsPayload | null {
+    return encodeOutgoingChatPacket(messageText, this.chatTemplate);
+  }
+
+  /**
+   * Entry point for every WebSocket frame captured inside the Electron WebView.
    */
   public handleWebViewFrame(msg: WebViewFrameMessage): ZigaEvent | null {
     const state = this.store.getState();
     if (!state.socketConnected) {
-      this.activeWebViewSocketUrl = msg.url;
+      this.activeSocketConnected = true;
       this.store.dispatch({ type: 'ConnectionChanged', socketConnected: true, reconnecting: false });
     }
 
     let event: ZigaEvent | null = null;
     if (msg.isBinary && msg.base64) {
       const bytes = Buffer.from(msg.base64, 'base64');
+      if (msg.direction === 'OUT' && !msg.injected) {
+        const mvTpl = captureBinaryMoveTemplate(bytes);
+        if (mvTpl) this.moveTemplate = mvTpl;
+        const chatTpl = captureBinaryChatTemplate(bytes);
+        if (chatTpl) this.chatTemplate = chatTpl;
+      }
       event = decodeBinaryZigaFrame(msg.direction, bytes, state.redBottom, this.rotated180);
     } else if (!msg.isBinary && msg.text) {
+      if (msg.direction === 'OUT' && !msg.injected) {
+        const mvTpl = captureTextMoveTemplate(msg.text);
+        if (mvTpl) this.moveTemplate = mvTpl;
+        const chatTpl = captureTextChatTemplate(msg.text);
+        if (chatTpl) this.chatTemplate = chatTpl;
+      }
       event = decodeSocketIoTextFrame(msg.direction, msg.text, state.redBottom, this.rotated180);
     }
 
@@ -199,57 +156,108 @@ export class SocketIoWebViewBridge extends EventEmitter {
     return event;
   }
 
+  private resolveAutoSideFromSignal(sig: Extract<ZigaEvent, { kind: 'signal' }>): {
+    redBottom?: boolean;
+    isSpectator?: boolean;
+  } {
+    if (sig.myUserId) {
+      this.knownUserId = sig.myUserId;
+    }
+
+    let redBottom = sig.redBottom;
+    let isSpectator = sig.isSpectator;
+
+    const uid = sig.myUserId ?? this.knownUserId;
+    if (uid && (sig.redUserId || sig.blackUserId)) {
+      if (sig.redUserId && uid === sig.redUserId) {
+        redBottom = true;
+        isSpectator = false;
+      } else if (sig.blackUserId && uid === sig.blackUserId) {
+        redBottom = false;
+        isSpectator = false;
+      } else if (sig.redUserId && sig.blackUserId) {
+        isSpectator = true;
+      }
+    }
+
+    return { redBottom, isSpectator };
+  }
+
   private applyEventToStore(event: ZigaEvent, raw: WebViewFrameMessage): void {
     const state = this.store.getState();
 
     if (event.kind === 'signal') {
       if (event.signalType === 'HEARTBEAT') return;
 
-      const logItem: DecodedFrameLog = {
-        timestamp: raw.timestamp,
-        direction: event.direction,
-        transport: raw.transport,
-        summary: `SIGNAL ${event.signalType}${event.fen ? ' (FEN)' : ''}`,
-        url: raw.url,
-      };
-      this.emit('frame', logItem);
+      const resolved = this.resolveAutoSideFromSignal(event);
 
       switch (event.signalType) {
+        case 'USER_INFO':
+          if (resolved.isSpectator !== undefined) {
+            this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
+          }
+          if (resolved.redBottom !== undefined && !resolved.isSpectator) {
+            this.store.dispatch({ type: 'ManualSideToggle', redBottom: resolved.redBottom });
+          }
+          break;
+
         case 'MATCH_STARTED':
         case 'NEW_MATCH':
+          this.clearOpponentTurnTimer();
           this.store.dispatch({
             type: 'MatchStarted',
             incrementMatchCount: true,
-            redBottom: event.redBottom,
+            redBottom: resolved.redBottom,
+            isSpectator: resolved.isSpectator ?? false,
           });
           if (event.fen) {
             this.store.dispatch({
               type: 'BoardSync',
-              redBottom: event.redBottom ?? this.store.getState().redBottom,
+              redBottom: resolved.redBottom ?? this.store.getState().redBottom,
               syncedFen: event.fen,
               turn: event.turn ?? extractTurnChar(event.fen),
               resetHistory: true,
               reason: 'MATCH_START_FEN',
+              isSpectator: resolved.isSpectator ?? false,
             });
+          }
+          if (!this.store.getState().isSpectator && this.store.getState().phase === 'WAITING_OPPONENT') {
+            this.markOpponentTurnStarted(raw.timestamp);
           }
           this.emit('match-started', this.store.getState());
           break;
 
         case 'GAME_START_OR_STATE':
+        case 'ROOM_SYNC':
           if (event.fen) {
             this.store.dispatch({
               type: 'BoardSync',
-              redBottom: event.redBottom ?? state.redBottom,
+              redBottom: resolved.redBottom ?? state.redBottom,
               syncedFen: event.fen,
               turn: event.turn ?? extractTurnChar(event.fen),
               resetHistory: true,
               reason: 'SOCKET_STATE_SYNC',
+              isSpectator: resolved.isSpectator,
             });
-            this.emit('board-updated', { state: this.store.getState(), lastOppMove: null, wasCapture: false });
+            const updated = this.store.getState();
+            if (!updated.isSpectator && updated.phase === 'WAITING_OPPONENT') {
+              this.markOpponentTurnStarted(raw.timestamp);
+            } else {
+              this.clearOpponentTurnTimer();
+            }
+            this.emit('board-updated', { state: updated, lastOppMove: null, wasCapture: false });
+          } else {
+            if (resolved.isSpectator !== undefined) {
+              this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
+            }
+            if (resolved.redBottom !== undefined && !resolved.isSpectator) {
+              this.store.dispatch({ type: 'ManualSideToggle', redBottom: resolved.redBottom });
+            }
           }
           break;
 
         case 'SEAT_WAITING_READY':
+          this.clearOpponentTurnTimer();
           this.store.dispatch({ type: 'SeatWaitingReady', waiting: true });
           break;
 
@@ -257,44 +265,57 @@ export class SocketIoWebViewBridge extends EventEmitter {
           this.store.dispatch({ type: 'SeatWaitingReady', waiting: false });
           break;
 
-        case 'GAME_END':
+        case 'GAME_END': {
+          this.clearOpponentTurnTimer();
           this.store.dispatch({ type: 'GameEnded' });
-          this.emit('game-ended', this.store.getState());
+          const result: GameResultKind | undefined = event.gameResult;
+          this.emit('game-ended', { state: this.store.getState(), result });
           break;
+        }
       }
       return;
     }
 
     // Move event
     const uci = event.uciMove.toLowerCase();
-    const logItem: DecodedFrameLog = {
-      timestamp: raw.timestamp,
-      direction: event.direction,
-      transport: raw.transport,
-      summary: `MOVE ${uci}${event.remainSeconds >= 0 ? ` (${event.remainSeconds}s)` : ''}`,
-      url: raw.url,
-    };
-    this.emit('frame', logItem);
 
     if (event.direction === 'OUT') {
-      this.store.dispatch({ type: 'ManualSelfMoveOut', uci, atMs: raw.timestamp });
+      // Auto side confirmation: if we make the very first move from startpos, we are definitely Red
+      const isStartpos = extractPlacement(state.currentFen) === extractPlacement(STARTPOS_FEN);
+      if (isStartpos && (!state.sideConfirmed || !state.redBottom)) {
+        this.store.dispatch({ type: 'ManualSideToggle', redBottom: true });
+      }
+      if (state.isSpectator) {
+        this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: false });
+      }
+      if (!raw.injected) {
+        this.store.dispatch({ type: 'ManualSelfMoveOut', uci, atMs: raw.timestamp });
+      }
+      this.markOpponentTurnStarted(raw.timestamp);
       this.emit('self-move', { uci, state: this.store.getState() });
       return;
     }
 
     // Direction == 'IN'
     if (this.store.isRecentSelfMove(uci, raw.timestamp)) {
-      // Echo of our own move — ignore duplicate application
       return;
     }
 
-    const curFen = state.currentFen;
+    // Auto side detection on opening move: if an IN move arrives on startpos, Red moved (opponent), so we are Black!
+    const isStartpos = extractPlacement(state.currentFen) === extractPlacement(STARTPOS_FEN);
+    if (isStartpos && state.moveHistory.length === 0 && !state.isSpectator && state.redBottom) {
+      this.store.dispatch({ type: 'ManualSideToggle', redBottom: false });
+    }
+
+    const latest = this.store.getState();
+    const curFen = latest.currentFen;
     const curTurnIsRed = extractTurnChar(curFen) === 'w';
     const wasCapture = isCaptureMove(curFen, uci);
 
     if (isLegalMoveStrict(curFen, uci, curTurnIsRed)) {
       const nextFen = applyMove(curFen, uci);
       if (nextFen) {
+        this.clearOpponentTurnTimer();
         this.store.dispatch({ type: 'OpponentMoveIn', uciMove: uci, nextFen });
         this.emit('board-updated', {
           state: this.store.getState(),
@@ -302,18 +323,19 @@ export class SocketIoWebViewBridge extends EventEmitter {
           wasCapture,
         });
       }
-    } else {
-      // Try 180-degree rotated coordinates if board orientation was flipped on server
+    } else if (raw.isBinary && raw.base64) {
+      // Auto-detect 180-degree board coordinate flip on server
       const rotated = decodeBinaryZigaFrame(
         'IN',
-        Buffer.from(raw.base64 ?? '', 'base64'),
-        state.redBottom,
+        Buffer.from(raw.base64, 'base64'),
+        latest.redBottom,
         !this.rotated180
       );
       if (rotated && rotated.kind === 'move' && isLegalMoveStrict(curFen, rotated.uciMove, curTurnIsRed)) {
         this.rotated180 = !this.rotated180;
         const nextFen = applyMove(curFen, rotated.uciMove);
         if (nextFen) {
+          this.clearOpponentTurnTimer();
           this.store.dispatch({ type: 'OpponentMoveIn', uciMove: rotated.uciMove, nextFen });
           this.emit('board-updated', {
             state: this.store.getState(),
@@ -326,14 +348,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
   }
 
   public async close(): Promise<void> {
-    this.disconnectExternalSocketIo();
-    if (this.ioServer) {
-      await this.ioServer.close();
-      this.ioServer = null;
-    }
-    if (this.localServer) {
-      this.localServer.close();
-      this.localServer = null;
-    }
+    this.activeSocketConnected = false;
+    this.clearOpponentTurnTimer();
   }
 }

@@ -2,27 +2,29 @@
   "name": "emchess-pc",
   "version": "3.9.0",
   "author": "EM Chess PC",
-  "description": "EM Chess PC — Desktop Xiangqi Assistant porting 1:1 playing strategy from EM-Chess v3.9 with WebView Socket.IO bridge (no VPN)",
+  "description": "EM Chess PC — Desktop Xiangqi Application",
   "main": "dist/main/main.js",
   "scripts": {
     "build": "tsc && npm run copy-assets",
+    "build:release": "npm run build && node scripts/protect-build.mjs",
     "copy-assets": "node -e \"const fs=require('fs'); fs.mkdirSync('dist/renderer',{recursive:true}); fs.copyFileSync('src/renderer/index.html','dist/renderer/index.html'); fs.copyFileSync('src/renderer/styles.css','dist/renderer/styles.css');\"",
     "dev": "npm run build && electron .",
     "start": "electron .",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "setup:engine": "node scripts/download-pikafish.mjs",
-    "pack:win": "npm run build && electron-builder --win portable --publish never",
-    "pack:linux": "npm run build && electron-builder --linux AppImage --publish never"
+    "pack:win": "npm run build:release && electron-builder --win portable --publish never",
+    "pack:linux": "npm run build:release && electron-builder --linux AppImage --publish never"
   },
   "dependencies": {
-    "socket.io": "^4.8.1",
-    "socket.io-client": "^4.8.1"
+    "bytenode": "^2.1.0"
   },
   "devDependencies": {
+    "@electron/fuses": "^2.1.3",
     "@types/node": "^22.10.0",
     "electron": "^35.1.5",
     "electron-builder": "^25.1.8",
+    "javascript-obfuscator": "^5.11.0",
     "typescript": "^5.7.3",
     "vitest": "^3.0.9"
   },
@@ -31,13 +33,17 @@
     "productName": "EM Chess PC",
     "asar": true,
     "asarUnpack": [
-      "dist/main/webviewPreload.js"
+      "dist/main/webviewPreload.js",
+      "dist/main/webviewPreload.jsc",
+      "node_modules/bytenode/**"
     ],
+    "afterPack": "scripts/after-pack.cjs",
     "directories": {
       "output": "release"
     },
     "files": [
       "dist/**/*",
+      "!dist/**/*.map",
       "package.json"
     ],
     "extraResources": [

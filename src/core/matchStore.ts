@@ -32,6 +32,7 @@ export interface MatchBoardState {
   redBottom: boolean;
   myColor: 'w' | 'b';
   sideConfirmed: boolean;
+  isSpectator: boolean;
   currentFen: string;
   baseFen: string;
   moveHistory: string[];
@@ -46,7 +47,7 @@ export interface MatchBoardState {
 }
 
 export type MatchIntent =
-  | { type: 'MatchStarted'; incrementMatchCount?: boolean; redBottom?: boolean }
+  | { type: 'MatchStarted'; incrementMatchCount?: boolean; redBottom?: boolean; isSpectator?: boolean }
   | { type: 'GameEnded' }
   | { type: 'SeatWaitingReady'; waiting: boolean }
   | { type: 'OpponentMoveIn'; uciMove: string; nextFen: string }
@@ -59,9 +60,11 @@ export type MatchIntent =
       turn: 'w' | 'b';
       resetHistory?: boolean;
       reason?: string;
+      isSpectator?: boolean;
     }
   | { type: 'ConnectionChanged'; socketConnected: boolean; reconnecting?: boolean }
-  | { type: 'ManualSideToggle'; redBottom: boolean };
+  | { type: 'ManualSideToggle'; redBottom: boolean }
+  | { type: 'SpectatorModeChanged'; isSpectator: boolean };
 
 const SELF_ECHO_WINDOW_MS = 3000;
 
@@ -107,6 +110,7 @@ export function createInitialMatchState(): MatchBoardState {
     redBottom: true,
     myColor: 'w',
     sideConfirmed: true,
+    isSpectator: false,
     currentFen: STARTPOS_FEN,
     baseFen: STARTPOS_FEN,
     moveHistory: [],
@@ -213,6 +217,7 @@ export class MatchStore {
   public canBotSearchOrMove(): boolean {
     const s = this.state;
     return (
+      !s.isSpectator &&
       s.sideConfirmed &&
       extractTurnChar(s.currentFen) === s.myColor &&
       s.phase === 'PLAYING_OUR_TURN'
@@ -255,6 +260,7 @@ export class MatchStore {
         const redBottom = intent.redBottom ?? cur.redBottom;
         const myColor: 'w' | 'b' = redBottom ? 'w' : 'b';
         const sideConfirmed = intent.redBottom !== undefined ? true : cur.sideConfirmed;
+        const isSpectator = intent.isSpectator ?? false;
         return {
           ...cur,
           phase: computePhase({
@@ -270,6 +276,7 @@ export class MatchStore {
           redBottom,
           myColor,
           sideConfirmed,
+          isSpectator,
           currentFen: STARTPOS_FEN,
           baseFen: STARTPOS_FEN,
           moveHistory: [],
@@ -423,6 +430,7 @@ export class MatchStore {
         const reason = intent.reason ?? 'SYNC';
         const matchActive =
           cur.matchActive || reason.includes('START') || reason.includes('SYNC');
+        const isSpectator = intent.isSpectator ?? cur.isSpectator;
         return {
           ...cur,
           phase: computePhase({
@@ -437,6 +445,7 @@ export class MatchStore {
           redBottom: intent.redBottom,
           myColor,
           sideConfirmed: true,
+          isSpectator,
           currentFen: normalized,
           baseFen: resetHistory ? normalized : cur.baseFen,
           moveHistory: resetHistory ? [] : cur.moveHistory,
@@ -482,6 +491,15 @@ export class MatchStore {
           redBottom: intent.redBottom,
           myColor,
           sideConfirmed: true,
+          isSpectator: false,
+          version,
+        };
+      }
+
+      case 'SpectatorModeChanged': {
+        return {
+          ...cur,
+          isSpectator: intent.isSpectator,
           version,
         };
       }

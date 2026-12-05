@@ -49,7 +49,7 @@ import {
   ZIGA_CMD,
 } from '../src/protocol/zigaProtocol';
 
-const BOOK_PATH = path.resolve(__dirname, '..', 'assets', 'extreme_book.bin');
+const BOOK_PATH = path.resolve(__dirname, '..', 'assets', 'cache.dat');
 
 describe('1. XiangqiRules & Tactical Metrics (1:1 APK Parity)', () => {
   it('generates 44 legal moves from startpos and applies h2e2 cleanly', () => {

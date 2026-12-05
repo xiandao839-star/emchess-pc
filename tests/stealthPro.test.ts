@@ -1,0 +1,320 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { describe, expect, it } from 'vitest';
+import { AutoChatGenerator, ChatEventKind } from '../src/core/autoChatGenerator';
+import {
+  applyHumanizedMoveSelection,
+  computeHumanChatDelayMs,
+  computeHumanMoveDelayMs,
+} from '../src/core/humanizer';
+import { MatchStore } from '../src/core/matchStore';
+import { AnalysisResult, STARTPOS_FEN } from '../src/core/types';
+import { SocketIoWebViewBridge } from '../src/protocol/socketIoBridge';
+import {
+  captureBinaryChatTemplate,
+  captureBinaryMoveTemplate,
+  captureTextChatTemplate,
+  captureTextMoveTemplate,
+  decodeBinaryZigaFrame,
+  decodeSocketIoTextFrame,
+  encodeOutgoingChatPacket,
+  encodeOutgoingMovePacket,
+  ZIGA_CMD,
+} from '../src/protocol/zigaProtocol';
+
+const ROOT_DIR = path.resolve(__dirname, '..');
+
+function walkFiles(dir: string): string[] {
+  const out: string[] = [];
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) out.push(...walkFiles(full));
+    else out.push(full);
+  }
+  return out;
+}
+
+describe('Stealth Pro Compliance & Cross-Check Audit', () => {
+  it('Rule 1: 100% WebSocket Native — ZERO sendInputEvent or simulated canvas clicks in src/', () => {
+    const srcFiles = walkFiles(path.join(ROOT_DIR, 'src'));
+    expect(srcFiles.length).toBeGreaterThan(0);
+
+    for (const file of srcFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content).not.toMatch(/sendInputEvent/i);
+      expect(content).not.toMatch(/dispatchEvent\s*\(\s*new\s+MouseEvent/i);
+    }
+
+    const preloadContent = fs.readFileSync(
+      path.join(ROOT_DIR, 'src', 'main', 'webviewPreload.ts'),
+      'utf8'
+    );
+    expect(preloadContent).toContain('originalSend.call(target.ws, payload)');
+  });
+
+  it('Rule 2: Zero Tech Leak — ZERO forbidden technical strings anywhere in src/renderer/', () => {
+    const rendererFiles = walkFiles(path.join(ROOT_DIR, 'src', 'renderer'));
+    expect(rendererFiles.length).toBeGreaterThanOrEqual(3);
+
+    const forbiddenPatterns = [
+      /pikafish/i,
+      /nnue/i,
+      /socket\.io/i,
+      /chessdb/i,
+      /ecoponder/i,
+      /127\.0\.0\.1/,
+      /wss:\/\//i,
+      /sv\.ziga\.games/i,
+      /33,000/,
+      /extreme_book/i,
+      /devtools/i,
+      /18091/,
+    ];
+
+    for (const file of rendererFiles) {
+      const content = fs.readFileSync(file, 'utf8');
+      for (const pat of forbiddenPatterns) {
+        expect(content, `Forbidden pattern ${pat} leaked in ${path.basename(file)}`).not.toMatch(pat);
+      }
+    }
+
+    const rendererTs = fs.readFileSync(path.join(ROOT_DIR, 'src', 'renderer', 'renderer.ts'), 'utf8');
+    expect(rendererTs).toContain("https://zigavn.com/");
+  });
+});
+
+describe('Native WebSocket Move/Chat Packet Capture, Encoding & Auto Side/Spectator', () => {
+  it('captures binary CMD_MOVE=28 template, increments sequence, and round-trips encoded move', () => {
+    const sample = new Uint8Array([0, 9, ZIGA_CMD.CMD_MOVE, 0x05, 0x11, 0x22, 0x33, 7, 2, 4, 2]);
+    const tpl = captureBinaryMoveTemplate(sample);
+    expect(tpl).not.toBeNull();
+
+    const encoded = encodeOutgoingMovePacket('b2e2', true, false, tpl);
+    expect(encoded).not.toBeNull();
+    expect(encoded!.isBinary).toBe(true);
+
+    const outBytes = Buffer.from(encoded!.base64!, 'base64');
+    expect(outBytes[3]).toBe(0x06); // sequence incremented
+    expect(outBytes[4]).toBe(0x11); // header preserved
+    const decoded = decodeBinaryZigaFrame('OUT', outBytes, true, false);
+    expect(decoded?.kind).toBe('move');
+    if (decoded?.kind === 'move') {
+      expect(decoded.uciMove).toBe('b2e2');
+    }
+  });
+
+  it('captures Socket.IO text move & chat templates and encodes matching outgoing payloads', () => {
+    const mvTpl = captureTextMoveTemplate('42["make_move",{"room":99,"x1":7,"y1":2,"x2":4,"y2":2}]');
+    expect(mvTpl?.kind).toBe('socketio');
+    const encMv = encodeOutgoingMovePacket('c3c4', true, false, mvTpl);
+    expect(encMv?.isBinary).toBe(false);
+    expect(encMv?.text).toContain('"room":99');
+    const decMv = decodeSocketIoTextFrame('OUT', encMv!.text!, true, false);
+    expect(decMv?.kind).toBe('move');
+    if (decMv?.kind === 'move') expect(decMv.uciMove).toBe('c3c4');
+
+    const chatTpl = captureTextChatTemplate('42["room_chat",{"room":99,"msg":"hello"}]');
+    expect(chatTpl?.kind).toBe('socketio');
+    const encChat = encodeOutgoingChatPacket('Chào bác nhé!', chatTpl);
+    expect(encChat?.isBinary).toBe(false);
+    expect(encChat?.text).toBe('42["room_chat",{"room":99,"msg":"Chào bác nhé!"}]');
+  });
+
+  it('captures binary CMD_CHAT_OUT_17=23 template and encodes UTF-8 Vietnamese chat', () => {
+    const sampleText = Buffer.from('hi', 'utf8');
+    const bodyLen = 5 + 2 + sampleText.length;
+    const raw = new Uint8Array(2 + bodyLen);
+    raw[0] = 0;
+    raw[1] = bodyLen;
+    raw[2] = ZIGA_CMD.CMD_CHAT_OUT_17;
+    raw[3] = 0xaa;
+    raw[7] = 0;
+    raw[8] = sampleText.length;
+    raw.set(sampleText, 9);
+
+    const tpl = captureBinaryChatTemplate(raw);
+    expect(tpl?.kind).toBe('binary');
+    const encoded = encodeOutgoingChatPacket('Chiếu tướng bác ơi!', tpl);
+    expect(encoded?.isBinary).toBe(true);
+    const buf = Buffer.from(encoded!.base64!, 'base64');
+    expect(buf[2]).toBe(ZIGA_CMD.CMD_CHAT_OUT_17);
+    expect(buf[3]).toBe(0xaa);
+    expect(buf.toString('utf8')).toContain('Chiếu tướng bác ơi!');
+  });
+
+  it('auto-detects side & locks spectator mode in MatchStore via WebView WebSocket frames', () => {
+    const store = new MatchStore();
+    const bridge = new SocketIoWebViewBridge(store);
+
+    // Spectator USER_INFO + MATCH_STARTED
+    bridge.handleWebViewFrame({
+      direction: 'IN',
+      url: 'ws://game',
+      transport: 'socketio',
+      isBinary: false,
+      text: '42["user_info",{"myUserId":"u999","redUserId":"u1","blackUserId":"u2"}]',
+      timestamp: 1000,
+    });
+    expect(store.getState().isSpectator).toBe(true);
+    expect(store.canBotSearchOrMove()).toBe(false);
+
+    // Player as Black via MATCH_STARTED
+    bridge.handleWebViewFrame({
+      direction: 'IN',
+      url: 'ws://game',
+      transport: 'socketio',
+      isBinary: false,
+      text: '42["game_start",{"myUserId":"u2","redUserId":"u1","blackUserId":"u2","fen":"' + STARTPOS_FEN + '"}]',
+      timestamp: 2000,
+    });
+    expect(store.getState().isSpectator).toBe(false);
+    expect(store.getState().redBottom).toBe(false);
+    expect(store.getState().myColor).toBe('b');
+  });
+});
+
+describe('Anti-AI Humanizer & Combinatorial AutoChatGenerator', () => {
+  it('never returns 0ms move or chat delays and obeys opening/middlegame/complex bounds', () => {
+    const opening = computeHumanMoveDelayMs({
+      fen: STARTPOS_FEN,
+      moveUci: 'h2e2',
+      ply: 2,
+      sourceTag: 'BOOK',
+      searchElapsedMs: 0,
+      rng: () => 0.5,
+    });
+    expect(opening.targetThinkMs).toBeGreaterThanOrEqual(900);
+    expect(opening.targetThinkMs).toBeLessThanOrEqual(2300);
+    expect(opening.remainingWaitMs).toBeGreaterThanOrEqual(900);
+
+    const midgame = computeHumanMoveDelayMs({
+      fen: '2bakab2/9/2n1c1n2/p1p1p1p1p/9/9/P1P1P1P1P/2N1C1N2/9/2BAKAB2 w - - 0 10',
+      moveUci: 'c2d4',
+      ply: 18,
+      sourceTag: 'NORM',
+      searchElapsedMs: 250,
+      rng: () => 0.5,
+    });
+    expect(midgame.targetThinkMs).toBeGreaterThanOrEqual(1800);
+    expect(midgame.targetThinkMs).toBeLessThanOrEqual(5500);
+    expect(midgame.remainingWaitMs).toBeGreaterThan(350);
+
+    const complex = computeHumanMoveDelayMs({
+      fen: '2bakab2/9/2n1c1n2/p1p1p1p1p/9/9/P1P1P1P1P/2N1C1N2/9/2BAKAB2 w - - 0 10',
+      moveUci: 'c2e2',
+      ply: 24,
+      sourceTag: 'NORM',
+      searchElapsedMs: 400,
+      isCheck: true,
+      rng: () => 0.5,
+    });
+    expect(complex.targetThinkMs).toBeGreaterThanOrEqual(4000);
+    expect(complex.targetThinkMs).toBeLessThanOrEqual(9000);
+
+    const chatDelay = computeHumanChatDelayMs('Chào bác, làm ván vui vẻ nhé!', () => 0.5);
+    expect(chatDelay).toBeGreaterThanOrEqual(1500);
+    expect(chatDelay).toBeLessThanOrEqual(4000);
+  });
+
+  it('selects PV2 in Natural mode when delta is small, but strictly preserves mates & checks', () => {
+    const quietFen = '2bakab2/9/2n1c1n2/p1p1p1p1p/9/9/P1P1P1P1P/2N1C1N2/9/2BAKAB2 w - - 0 10';
+    const analysis: AnalysisResult = {
+      bestMove: 'e2e5',
+      ponderMove: 'c9e7',
+      pvList: [
+        {
+          rank: 1,
+          bestMove: 'e2e5',
+          score: { isMate: false, score: 40 },
+          depth: 18,
+          pvMoves: ['e2e5', 'c9e7'],
+          nps: 300000,
+          nodes: 100000,
+        },
+        {
+          rank: 2,
+          bestMove: 'c2d4',
+          score: { isMate: false, score: 20 }, // 20cp delta <= 45cp
+          depth: 18,
+          pvMoves: ['c2d4', 'c9e7'],
+          nps: 300000,
+          nodes: 100000,
+        },
+      ],
+      errorMessage: null,
+      nps: 300000,
+      isPonderHit: false,
+      isBookHit: false,
+      isCloudHit: false,
+      isOnlyMove: false,
+      isExtended: false,
+      searchElapsedMs: 300,
+      bestMoveChangedAtLastDepth: false,
+      stopReason: 'NORM',
+      activeThreadsUsed: 2,
+    };
+
+    const pickNatural = applyHumanizedMoveSelection({
+      fen: quietFen,
+      mySideIsRed: true,
+      ply: 16,
+      profile: 'natural',
+      analysis,
+      sourceTag: 'NORM',
+      rng: () => 0.15,
+    });
+    expect(pickNatural.wasHumanized).toBe(true);
+    expect(pickNatural.chosenMove).toBe('c2d4');
+
+    // Mate sequence must NEVER be weakened
+    const mateAnalysis: AnalysisResult = {
+      ...analysis,
+      pvList: [
+        { ...analysis.pvList[0], score: { isMate: true, score: 3 } },
+        analysis.pvList[1],
+      ],
+    };
+    const pickMate = applyHumanizedMoveSelection({
+      fen: quietFen,
+      mySideIsRed: true,
+      ply: 16,
+      profile: 'natural',
+      analysis: mateAnalysis,
+      sourceTag: 'MATE',
+      rng: () => 0.01,
+    });
+    expect(pickMate.wasHumanized).toBe(false);
+    expect(pickMate.chosenMove).toBe('e2e5');
+  });
+
+  it('generates thousands of Vietnamese chat combinations and enforces cooldowns', () => {
+    expect(AutoChatGenerator.countTotalCombinations()).toBeGreaterThan(5000);
+
+    const gen = new AutoChatGenerator();
+    const events: ChatEventKind[] = [
+      'OPENING',
+      'BIG_CAPTURE',
+      'OPP_BLUNDER',
+      'CHECK_OR_MATE',
+      'COMEBACK',
+      'OPP_SLOW',
+      'WIN',
+      'LOSS',
+      'DRAW',
+    ];
+    for (const ev of events) {
+      const msg = gen.composeUnique(ev, 'high');
+      expect(msg.length).toBeGreaterThan(5);
+    }
+
+    const first = gen.maybeGenerate('BIG_CAPTURE', 'medium', { nowMs: 10000, force: true });
+    expect(first).not.toBeNull();
+    // Suppressed during 18s cooldown for medium
+    const blocked = gen.maybeGenerate('OPP_BLUNDER', 'medium', { nowMs: 15000, rng: () => 0.01 });
+    expect(blocked).toBeNull();
+    // Allowed after cooldown expires
+    const allowed = gen.maybeGenerate('OPP_BLUNDER', 'medium', { nowMs: 30000, rng: () => 0.01 });
+    expect(allowed).not.toBeNull();
+  });
+});

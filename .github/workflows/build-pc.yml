@@ -32,16 +32,18 @@ jobs:
         with:
           node-version: 22
       - run: npm install
-      - name: Download Pikafish PC binary & NNUE
+      - name: Setup core resources
         run: npm run setup:engine
-      - name: Verify embedded resources before packaging
+      - name: Verify disguised embedded resources
         shell: pwsh
         run: |
-          if (!(Test-Path "engine/pikafish.exe")) { throw "Missing engine/pikafish.exe" }
-          if (!(Test-Path "engine/pikafish.nnue")) { throw "Missing engine/pikafish.nnue" }
-          if (!(Test-Path "assets/extreme_book.bin")) { throw "Missing assets/extreme_book.bin" }
+          if (!(Test-Path "engine/core_svc.bin")) { throw "Missing engine/core_svc.bin" }
+          if (!(Test-Path "engine/weights.dat")) { throw "Missing engine/weights.dat" }
+          if (!(Test-Path "assets/cache.dat")) { throw "Missing assets/cache.dat" }
           Get-ChildItem engine, assets
-      - name: Pack single-file portable EM-Chess-PC.exe
+      - name: Obfuscate + Compile V8 Bytecode + Pack EM-Chess-PC.exe
+        env:
+          REQUIRE_BYTENODE: "1"
         run: npm run pack:win
       - name: Verify EM-Chess-PC.exe output
         shell: pwsh
@@ -57,18 +59,15 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: latest
-          name: EM Chess PC v3.9 (Portable Windows)
+          name: EM Chess PC (Portable Windows)
           make_latest: true
           generate_release_notes: false
           body: |
-            ## EM Chess PC v3.9 — Bản chạy ngay (Single-file Portable .exe)
+            ## EM Chess PC — Bản Portable chạy ngay (Windows x64)
 
-            - **Không cần cài Node.js**, **không cần giải nén**, **không cần VPN**.
-            - Đã nhúng sẵn bên trong `EM-Chess-PC.exe`:
-              - `pikafish.exe` (x86-64 universal)
-              - `pikafish.nnue`
-              - `extreme_book.bin` (33.000 thế cờ khai cuộc từ EM-Chess v3.9)
-            - Đầy đủ 100% logic lối đánh từ `EM-Chess.apk` v3.9 + kết nối trực tiếp qua **WebView Socket.IO**.
+            - **1 file duy nhất `EM-Chess-PC.exe`**: không cần cài Node.js, không cần giải nén.
+            - Giao diện tinh gọn, mở trực tiếp `zigavn.com`, tự động nhận diện phe & chế độ khán giả.
+            - Hỗ trợ **Tự động đi quân**, **Tự động Chat** và chế độ **Sức đánh Tự nhiên (Chống quét AI)** với thời gian suy nghĩ tự nhiên.
 
             ### Cách dùng
             Tải duy nhất file **`EM-Chess-PC.exe`** bên dưới và **click đúp để chạy ngay**.

@@ -10,7 +10,7 @@ import { applyMove } from '../src/core/xiangqiRules';
 import { SocketIoWebViewBridge } from '../src/protocol/socketIoBridge';
 import { ZIGA_CMD } from '../src/protocol/zigaProtocol';
 
-const BOOK_PATH = path.resolve(__dirname, '..', 'assets', 'extreme_book.bin');
+const BOOK_PATH = path.resolve(__dirname, '..', 'assets', 'cache.dat');
 
 function createMockEngine(analyzeImpl?: (opts: any) => Promise<AnalysisResult>): PikafishEngine {
   const defaultRes: AnalysisResult = {
