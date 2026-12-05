@@ -10,12 +10,20 @@ interface EmChessApi {
   newGame: () => Promise<{ ok: boolean }>;
   toggleSide: (redBottom: boolean) => Promise<{ ok: boolean }>;
   updateSettings: (partial: Record<string, unknown>) => Promise<{ ok: boolean }>;
-  setDebugMode: (enabled: boolean) => Promise<{ ok: boolean; enabled: boolean }>;
+  setDebugMode: (enabled: boolean) => Promise<{
+    ok: boolean;
+    enabled: boolean;
+    history: string[];
+    status: DebugStatusPayload | null;
+  }>;
+  copyDebugLog: () => Promise<{ ok: boolean; count: number }>;
+  saveDebugLog: () => Promise<{ ok: boolean; filePath: string; filename: string; count: number }>;
+  clearDebugBuffer: () => Promise<{ ok: boolean }>;
   openInspector: () => Promise<{ ok: boolean }>;
   onStateUpdate: (cb: (data: AppStatePayload) => void) => () => void;
   onPvUpdate: (cb: (data: PvUpdatePayload) => void) => () => void;
   onDecision: (cb: (data: DecisionPayload | null) => void) => () => void;
-  onDebugFrame: (cb: (data: DebugFramePayload) => void) => () => void;
+  onDebugLine: (cb: (line: string) => void) => () => void;
   onDebugStatus: (cb: (data: DebugStatusPayload) => void) => () => void;
 }
 
@@ -65,15 +73,6 @@ interface DecisionPayload {
   scoreText: string;
   depth: number;
   pvMoves: string[];
-}
-
-interface DebugFramePayload {
-  timestamp: number;
-  direction: 'IN' | 'OUT';
-  isBinary: boolean;
-  size: number;
-  preview: string;
-  decoded: string;
 }
 
 interface DebugStatusPayload {
@@ -410,22 +409,48 @@ function applyState(state: AppStatePayload): void {
   }
 }
 
-function setDebugDrawerVisible(visible: boolean): void {
-  debugOpen = visible;
-  $('debug-drawer').classList.toggle('hidden', !visible);
-  void window.emchess.setDebugMode(visible);
+let debugToastTimer: ReturnType<typeof setTimeout> | null = null;
+
+function showDebugToast(msg: string): void {
+  const el = $('dbg-toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  if (debugToastTimer) clearTimeout(debugToastTimer);
+  debugToastTimer = setTimeout(() => {
+    el.classList.add('hidden');
+  }, 3200);
 }
 
-function appendDebugFrame(frame: DebugFramePayload): void {
-  if (!debugOpen) return;
-  const t = new Date(frame.timestamp).toLocaleTimeString();
-  const kind = frame.isBinary ? 'BIN' : 'TXT';
-  const line = `[${t}] ${frame.direction} ${kind}(${frame.size}B) ${frame.decoded} | ${frame.preview}`;
-  debugLines.push(line);
-  if (debugLines.length > 200) debugLines.shift();
+function renderDebugBuffer(): void {
+  $('dbg-count').textContent = `${debugLines.length}/1000`;
   const pre = $('dbg-log');
   pre.textContent = debugLines.join('\n');
   pre.scrollTop = pre.scrollHeight;
+}
+
+async function setDebugDrawerVisible(visible: boolean): Promise<void> {
+  debugOpen = visible;
+  $('debug-drawer').classList.toggle('hidden', !visible);
+  const res = await window.emchess.setDebugMode(visible);
+  if (visible && res && res.ok) {
+    debugLines.length = 0;
+    if (Array.isArray(res.history)) {
+      for (const line of res.history) {
+        debugLines.push(line);
+      }
+    }
+    if (res.status) {
+      applyDebugStatus(res.status);
+    }
+    renderDebugBuffer();
+  }
+}
+
+function appendDebugLine(line: string): void {
+  if (!debugOpen) return;
+  debugLines.push(line);
+  if (debugLines.length > 1000) debugLines.shift();
+  renderDebugBuffer();
 }
 
 function applyDebugStatus(st: DebugStatusPayload): void {
@@ -466,7 +491,7 @@ function wireUiEvents(): void {
     if (clickTimer) clearTimeout(clickTimer);
     if (clickCount >= 3) {
       clickCount = 0;
-      setDebugDrawerVisible(!debugOpen);
+      void setDebugDrawerVisible(!debugOpen);
       return;
     }
     clickTimer = setTimeout(() => {
@@ -474,15 +499,31 @@ function wireUiEvents(): void {
     }, 650);
   });
 
+  $('btn-dbg-copy').addEventListener('click', async () => {
+    const res = await window.emchess.copyDebugLog();
+    if (res.ok) {
+      showDebugToast(`Đã copy ${res.count} dòng`);
+    }
+  });
+  $('btn-dbg-save').addEventListener('click', async () => {
+    const res = await window.emchess.saveDebugLog();
+    if (res.ok) {
+      showDebugToast(`Đã lưu: ${res.filename}`);
+    } else {
+      showDebugToast('Lỗi lưu file');
+    }
+  });
+  $('btn-dbg-clear').addEventListener('click', async () => {
+    await window.emchess.clearDebugBuffer();
+    debugLines.length = 0;
+    renderDebugBuffer();
+    showDebugToast('Đã xóa bộ đệm');
+  });
   $('btn-dbg-inspect').addEventListener('click', () => {
     void window.emchess.openInspector();
   });
-  $('btn-dbg-clear').addEventListener('click', () => {
-    debugLines.length = 0;
-    $('dbg-log').textContent = '';
-  });
   $('btn-dbg-close').addEventListener('click', () => {
-    setDebugDrawerVisible(false);
+    void setDebugDrawerVisible(false);
   });
 
   $('btn-analyze').addEventListener('click', () => {
@@ -539,7 +580,7 @@ function wireUiEvents(): void {
       const k = e.key.toLowerCase();
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && k === 'd') {
         e.preventDefault();
-        setDebugDrawerVisible(!debugOpen);
+        void setDebugDrawerVisible(!debugOpen);
         return;
       }
       if (
@@ -582,7 +623,7 @@ async function bootstrap(): Promise<void> {
     renderBoard();
   });
   window.emchess.onDecision((dec) => applyDecision(dec));
-  window.emchess.onDebugFrame((frame) => appendDebugFrame(frame));
+  window.emchess.onDebugLine((line) => appendDebugLine(line));
   window.emchess.onDebugStatus((st) => applyDebugStatus(st));
 }
 

@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { describe, expect, it } from 'vitest';
 import { AutoChatGenerator, ChatEventKind } from '../src/core/autoChatGenerator';
+import { DebugRingBuffer, formatDebugFilename } from '../src/core/debugRingBuffer';
 import {
   applyHumanizedMoveSelection,
   computeHumanChatDelayMs,
@@ -396,3 +397,37 @@ describe('Anti-AI Humanizer & Combinatorial AutoChatGenerator', () => {
     expect(allowed).not.toBeNull();
   });
 });
+
+describe('Always-On Black-Box DebugRingBuffer (RAM, max 1,000 entries)', () => {
+  it('enforces max 1,000 capacity, formats exact black-box lines, clears cleanly, and names .txt files', () => {
+    const buf = new DebugRingBuffer(1000);
+    for (let i = 0; i < 1050; i++) {
+      buf.push({
+        timestamp: 1700000000000 + i,
+        direction: i % 2 === 0 ? 'IN' : 'OUT',
+        isBinary: true,
+        size: 11,
+        rawPreview: `00 09 1C 00 00 00 ${i.toString(16).padStart(2, '0')}`,
+        parsedEvent: `EVT_${i}`,
+        phase: 'PLAYING_OUR_TURN',
+        mySide: 'RED (w)',
+        turn: 'w',
+        roomId: '12345',
+      });
+    }
+
+    expect(buf.size()).toBe(1000);
+    const all = buf.getAll();
+    expect(all[0]).toContain('EVT_50');
+    expect(all[999]).toContain('EVT_1049');
+    expect(all[999]).toContain('[State: PLAYING_OUR_TURN / RED (w) / turn=w / room=12345]');
+
+    buf.clear();
+    expect(buf.size()).toBe(0);
+    expect(buf.getText()).toBe('');
+
+    const fname = formatDebugFilename(new Date(2026, 11, 5, 9, 8, 7));
+    expect(fname).toBe('emchess-debug-20261205-090807.txt');
+  });
+});
+

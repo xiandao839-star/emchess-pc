@@ -29,8 +29,11 @@ contextBridge.exposeInMainWorld('emchess', {
   updateSettings: (partial: Partial<RendererSettingsPayload>) =>
     ipcRenderer.invoke('settings:update', partial),
 
-  // Hidden diagnostics channel (inactive until unlocked via secret shortcut or triple-click)
+  // Hidden Black-Box Diagnostics channel
   setDebugMode: (enabled: boolean) => ipcRenderer.invoke('debug:set-mode', enabled),
+  copyDebugLog: () => ipcRenderer.invoke('debug:copy-log'),
+  saveDebugLog: () => ipcRenderer.invoke('debug:save-log'),
+  clearDebugBuffer: () => ipcRenderer.invoke('debug:clear-buffer'),
   openInspector: () => ipcRenderer.invoke('debug:open-inspector'),
 
   onStateUpdate: (cb: (payload: unknown) => void) => {
@@ -48,10 +51,10 @@ contextBridge.exposeInMainWorld('emchess', {
     ipcRenderer.on('engine:decision', handler);
     return () => ipcRenderer.removeListener('engine:decision', handler);
   },
-  onDebugFrame: (cb: (payload: unknown) => void) => {
-    const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);
-    ipcRenderer.on('debug:frame', handler);
-    return () => ipcRenderer.removeListener('debug:frame', handler);
+  onDebugLine: (cb: (line: string) => void) => {
+    const handler = (_ev: Electron.IpcRendererEvent, line: string) => cb(line);
+    ipcRenderer.on('debug:line', handler);
+    return () => ipcRenderer.removeListener('debug:line', handler);
   },
   onDebugStatus: (cb: (payload: unknown) => void) => {
     const handler = (_ev: Electron.IpcRendererEvent, data: unknown) => cb(data);

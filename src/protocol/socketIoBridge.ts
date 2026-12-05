@@ -181,12 +181,18 @@ export class SocketIoWebViewBridge extends EventEmitter {
     let event: ZigaEvent | null = null;
     let rawSize = 0;
     let preview = '';
+    let rawBinaryCmdHex = '';
 
     if (msg.isBinary && msg.base64) {
       const bytes = Buffer.from(msg.base64, 'base64');
       rawSize = bytes.length;
-      preview = toHexCompact(bytes, 40);
+      preview = toHexCompact(bytes, 96);
       this.session.transportMode = 'binary';
+      if (bytes.length > 0) {
+        const cmdOff =
+          bytes.length >= 3 && ((bytes[0] << 8) | bytes[1]) === bytes.length - 2 ? 2 : 0;
+        rawBinaryCmdHex = `0x${bytes[cmdOff].toString(16).toUpperCase().padStart(2, '0')}`;
+      }
 
       if (msg.direction === 'OUT' && !msg.injected) {
         const mvTpl = captureBinaryMoveTemplate(bytes);
@@ -197,7 +203,7 @@ export class SocketIoWebViewBridge extends EventEmitter {
       event = decodeBinaryZigaFrame(msg.direction, bytes, state.redBottom, this.rotated180);
     } else if (!msg.isBinary && msg.text) {
       rawSize = msg.text.length;
-      preview = msg.text.length > 180 ? msg.text.slice(0, 180) + '…' : msg.text;
+      preview = msg.text.length > 400 ? msg.text.slice(0, 400) + '…' : msg.text;
       const sioPrefixMatch = msg.text.trim().match(/^(42(?:\/[^,\[]+,)?)/);
       if (sioPrefixMatch) {
         this.session.transportMode = 'socketio';
@@ -215,11 +221,16 @@ export class SocketIoWebViewBridge extends EventEmitter {
       event = decodeSocketIoTextFrame(msg.direction, msg.text, state.redBottom, this.rotated180);
     }
 
-    // Emit raw diagnostic record for Hidden Debug Panel (excluding noisy heartbeats)
+    if (event) {
+      this.updateSessionFromEvent(event);
+      this.applyEventToStore(event, msg);
+    }
+
+    // Emit raw diagnostic record for Always-On Black-Box Ring Buffer (skip heartbeats)
     const isHeartbeat = event?.kind === 'signal' && event.signalType === 'HEARTBEAT';
     if (!isHeartbeat && rawSize > 0) {
       const decodedSummary = !event
-        ? 'RAW'
+        ? `RAW${rawBinaryCmdHex ? ` cmd=${rawBinaryCmdHex}` : ''}`
         : event.kind === 'move'
         ? `MOVE ${event.uciMove}${event.remainSeconds >= 0 ? ` (${event.remainSeconds}s)` : ''}`
         : `SIG ${event.signalType} cmd=0x${event.commandByte.toString(16).toUpperCase()}${
@@ -238,10 +249,6 @@ export class SocketIoWebViewBridge extends EventEmitter {
       this.emit('debug-frame', dbg);
     }
 
-    if (!event) return null;
-
-    this.updateSessionFromEvent(event);
-    this.applyEventToStore(event, msg);
     return event;
   }
 

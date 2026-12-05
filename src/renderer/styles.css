@@ -202,7 +202,7 @@ select:focus {
 
 /* Hidden diagnostics drawer */
 .debug-drawer {
-  height: 220px;
+  height: 250px;
   display: flex;
   flex-direction: column;
   background: #0b1018;
@@ -221,6 +221,9 @@ select:focus {
 }
 
 .debug-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   font-size: 11px;
   font-weight: 700;
   color: #fbbf24;
@@ -242,8 +245,19 @@ select:focus {
   border: 1px solid var(--border);
 }
 
+.dbg-toast {
+  font-size: 11px;
+  font-weight: 600;
+  color: #86efac;
+  background: rgba(34, 197, 94, 0.14);
+  border: 1px solid rgba(34, 197, 94, 0.4);
+  padding: 2px 8px;
+  border-radius: 5px;
+}
+
 .debug-actions {
   display: flex;
+  align-items: center;
   gap: 5px;
 }
 

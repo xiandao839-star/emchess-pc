@@ -35,17 +35,20 @@
         <!-- Hidden diagnostics drawer (toggled via Ctrl+Shift+D or triple-clicking logo) -->
         <div id="debug-drawer" class="debug-drawer hidden">
           <div class="debug-header">
-            <div class="debug-title">Bảng Chẩn đoán Ẩn</div>
+            <div class="debug-title">Hộp đen Chẩn đoán <span id="dbg-count" class="dbg-chip">0/1000</span></div>
             <div class="debug-meta">
               <span id="dbg-room" class="dbg-chip">Room: --</span>
               <span id="dbg-side" class="dbg-chip">Phe: --</span>
               <span id="dbg-turn" class="dbg-chip">Lượt: --</span>
               <span id="dbg-user" class="dbg-chip">TK: --</span>
-              <span id="dbg-tpl" class="dbg-chip">Gói đi: Mặc định</span>
+              <span id="dbg-tpl" class="dbg-chip">Gói đi: Trực tiếp</span>
             </div>
             <div class="debug-actions">
+              <span id="dbg-toast" class="dbg-toast hidden"></span>
+              <button id="btn-dbg-copy" class="btn btn-xs btn-primary">Copy Log</button>
+              <button id="btn-dbg-save" class="btn btn-xs">Lưu file .txt</button>
+              <button id="btn-dbg-clear" class="btn btn-xs">Xóa bộ đệm</button>
               <button id="btn-dbg-inspect" class="btn btn-xs">Kiểm tra Web</button>
-              <button id="btn-dbg-clear" class="btn btn-xs">Xóa</button>
               <button id="btn-dbg-close" class="btn btn-xs">Đóng</button>
             </div>
           </div>

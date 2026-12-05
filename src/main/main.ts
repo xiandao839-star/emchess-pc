@@ -8,13 +8,14 @@
  * - Production lockdown + Hidden Debug Mode (Ctrl+Shift+D / triple-click logo) with live IN/OUT inspector.
  */
 
-import { app, BrowserWindow, ipcMain, Menu, session, WebContents } from 'electron';
+import { app, BrowserWindow, clipboard, ipcMain, Menu, session, WebContents } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { pathToFileURL } from 'url';
 import { AutoChatGenerator, ChatEventKind, ChatIntensity } from '../core/autoChatGenerator';
 import { CloudBookPrefetcher } from '../core/cloudBook';
+import { DebugRingBuffer, formatDebugFilename } from '../core/debugRingBuffer';
 import {
   computeHumanChatDelayMs,
   computeHumanMoveDelayMs,
@@ -97,6 +98,7 @@ const book = new OpeningBookManager();
 const cloudBook = new CloudBookPrefetcher();
 const socketBridge = new SocketIoWebViewBridge(store);
 const autoChat = new AutoChatGenerator();
+const debugRingBuffer = new DebugRingBuffer(1000);
 
 let engine: PikafishEngine | null = null;
 let decisionEngine: MoveDecisionEngine | null = null;
@@ -813,7 +815,26 @@ function registerIpcHandlers(): void {
     return { ok: true };
   });
 
-  // Hidden Debug Mode IPC
+  // Hidden Black-Box Debug Mode IPC (100% RAM ring buffer until explicitly exported)
+  const recordSystemDebug = (rawPreview: string, parsedEvent: string) => {
+    const snap = socketBridge.getDebugSnapshot();
+    const line = debugRingBuffer.push({
+      timestamp: Date.now(),
+      direction: 'SYS',
+      isBinary: false,
+      size: 0,
+      rawPreview,
+      parsedEvent,
+      phase: snap.phase,
+      mySide: snap.mySide,
+      turn: snap.turn,
+      roomId: snap.roomId,
+    });
+    if (debugModeEnabled && mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('debug:line', line);
+    }
+  };
+
   ipcMain.handle('debug:set-mode', (_ev, enabled: boolean) => {
     debugModeEnabled = Boolean(enabled);
     if (!debugModeEnabled) {
@@ -823,10 +844,62 @@ function registerIpcHandlers(): void {
       if (mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.closeDevTools();
       }
-    } else {
-      broadcastDebugStatus();
+      return { ok: true, enabled: false, history: [], status: null };
     }
-    return { ok: true, enabled: debugModeEnabled };
+    const status = socketBridge.getDebugSnapshot();
+    broadcastDebugStatus();
+    return {
+      ok: true,
+      enabled: true,
+      history: debugRingBuffer.getAll(),
+      status,
+    };
+  });
+
+  ipcMain.handle('debug:copy-log', () => {
+    const text = debugRingBuffer.getText();
+    clipboard.writeText(text);
+    return { ok: true, count: debugRingBuffer.size() };
+  });
+
+  ipcMain.handle('debug:save-log', () => {
+    const filename = formatDebugFilename(new Date());
+    const preferredDirs: string[] = [];
+    if (process.env.PORTABLE_EXECUTABLE_DIR) {
+      preferredDirs.push(process.env.PORTABLE_EXECUTABLE_DIR);
+    }
+    try {
+      preferredDirs.push(app.getPath('desktop'));
+    } catch {
+      // ignore
+    }
+    preferredDirs.push(app.getPath('userData'));
+
+    const header = [
+      `# EM Chess PC Black-Box Snapshot (${new Date().toISOString()})`,
+      `# Status: ${JSON.stringify(socketBridge.getDebugSnapshot())}`,
+      `# Total Entries: ${debugRingBuffer.size()}`,
+      '',
+    ].join('\n');
+    const content = header + debugRingBuffer.getText() + '\n';
+
+    for (const dir of preferredDirs) {
+      try {
+        if (!dir) continue;
+        fs.mkdirSync(dir, { recursive: true });
+        const target = path.join(dir, filename);
+        fs.writeFileSync(target, content, 'utf8');
+        return { ok: true, filePath: target, filename, count: debugRingBuffer.size() };
+      } catch {
+        // try next directory
+      }
+    }
+    return { ok: false, filePath: '', filename, count: 0 };
+  });
+
+  ipcMain.handle('debug:clear-buffer', () => {
+    debugRingBuffer.clear();
+    return { ok: true };
   });
 
   ipcMain.handle('debug:open-inspector', () => {
@@ -839,16 +912,18 @@ function registerIpcHandlers(): void {
   });
 
   // Native WebView WebSocket IPC channels
-  ipcMain.on('webview-ws:open', (ev) => {
+  ipcMain.on('webview-ws:open', (ev, payload?: { url?: string }) => {
     activeWebviewContents = ev.sender;
     socketBridge.onWebViewSocketOpen();
+    recordSystemDebug(payload?.url ? `url=${payload.url}` : 'ws-open', 'WS_OPEN');
     broadcastState();
   });
 
-  ipcMain.on('webview-ws:close', () => {
+  ipcMain.on('webview-ws:close', (_ev, payload?: { url?: string }) => {
     cancelPendingAutoMove();
     cancelPendingAutoChat();
     socketBridge.onWebViewSocketClose();
+    recordSystemDebug(payload?.url ? `url=${payload.url}` : 'ws-close', 'WS_CLOSE');
     broadcastState();
   });
 
@@ -859,20 +934,42 @@ function registerIpcHandlers(): void {
 
   ipcMain.on('webview-ws:user-hint', (_ev, hint: { userId?: string; username?: string }) => {
     socketBridge.setPageUserIdentity(hint?.userId, hint?.username);
+    recordSystemDebug(
+      `uid=${hint?.userId || ''} name=${hint?.username || ''}`,
+      'USER_HINT'
+    );
     broadcastDebugStatus();
   });
 
-  ipcMain.on('webview-ws:inject-result', () => {
-    // Handled silently in release mode
+  ipcMain.on('webview-ws:inject-result', (_ev, res?: { ok?: boolean; reason?: string }) => {
+    recordSystemDebug(
+      `ok=${Boolean(res?.ok)} reason=${res?.reason || ''}`,
+      'WS_INJECT_RESULT'
+    );
   });
 }
 
 function wireBridgeEvents(): void {
   store.subscribe(() => broadcastState());
 
+  // Always-On Background Ring Buffer (records every IN/OUT frame into RAM even while panel is hidden)
   socketBridge.on('debug-frame', (rec: DebugFrameRecord) => {
+    const snap = socketBridge.getDebugSnapshot();
+    const line = debugRingBuffer.push({
+      timestamp: rec.timestamp,
+      direction: rec.direction,
+      isBinary: rec.isBinary,
+      size: rec.size,
+      rawPreview: rec.preview,
+      parsedEvent: rec.decoded,
+      phase: snap.phase,
+      mySide: snap.mySide,
+      turn: snap.turn,
+      roomId: snap.roomId,
+    });
     if (debugModeEnabled && mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('debug:frame', rec);
+      mainWindow.webContents.send('debug:line', line);
+      broadcastDebugStatus();
     }
   });
 
