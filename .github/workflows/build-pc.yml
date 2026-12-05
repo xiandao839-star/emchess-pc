@@ -7,6 +7,9 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -31,9 +34,43 @@ jobs:
       - run: npm install
       - name: Download Pikafish PC binary & NNUE
         run: npm run setup:engine
-      - name: Pack portable Windows EXE
+      - name: Verify embedded resources before packaging
+        shell: pwsh
+        run: |
+          if (!(Test-Path "engine/pikafish.exe")) { throw "Missing engine/pikafish.exe" }
+          if (!(Test-Path "engine/pikafish.nnue")) { throw "Missing engine/pikafish.nnue" }
+          if (!(Test-Path "assets/extreme_book.bin")) { throw "Missing assets/extreme_book.bin" }
+          Get-ChildItem engine, assets
+      - name: Pack single-file portable EM-Chess-PC.exe
         run: npm run pack:win
+      - name: Verify EM-Chess-PC.exe output
+        shell: pwsh
+        run: |
+          if (!(Test-Path "release/EM-Chess-PC.exe")) { throw "Missing release/EM-Chess-PC.exe" }
+          Get-Item "release/EM-Chess-PC.exe" | Format-List Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: EM-Chess-PC-Windows
-          path: release/*.exe
+          path: release/EM-Chess-PC.exe
+      - name: Publish to GitHub Releases (latest)
+        if: github.event_name != 'pull_request'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: EM Chess PC v3.9 (Portable Windows)
+          make_latest: true
+          generate_release_notes: false
+          body: |
+            ## EM Chess PC v3.9 — Bản chạy ngay (Single-file Portable .exe)
+
+            - **Không cần cài Node.js**, **không cần giải nén**, **không cần VPN**.
+            - Đã nhúng sẵn bên trong `EM-Chess-PC.exe`:
+              - `pikafish.exe` (x86-64 universal)
+              - `pikafish.nnue`
+              - `extreme_book.bin` (33.000 thế cờ khai cuộc từ EM-Chess v3.9)
+            - Đầy đủ 100% logic lối đánh từ `EM-Chess.apk` v3.9 + kết nối trực tiếp qua **WebView Socket.IO**.
+
+            ### Cách dùng
+            Tải duy nhất file **`EM-Chess-PC.exe`** bên dưới và **click đúp để chạy ngay**.
+          files: |
+            release/EM-Chess-PC.exe

@@ -13,6 +13,7 @@ import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { pathToFileURL } from 'url';
 import { CloudBookPrefetcher } from '../core/cloudBook';
 import { MatchStore } from '../core/matchStore';
 import { DecisionSettings, MoveDecisionEngine } from '../core/moveDecisionEngine';
@@ -61,11 +62,18 @@ const settings: AppSettings = {
 };
 
 function resolveResourcePath(...segments: string[]): string {
-  const candidates = [
+  const candidates: string[] = [];
+  if (process.env.PORTABLE_EXECUTABLE_DIR) {
+    candidates.push(path.join(process.env.PORTABLE_EXECUTABLE_DIR, ...segments));
+  }
+  if (process.resourcesPath) {
+    candidates.push(path.join(process.resourcesPath, ...segments));
+  }
+  candidates.push(
     path.join(app.getAppPath(), ...segments),
-    path.join(process.resourcesPath ?? '', ...segments),
-    path.join(__dirname, '..', '..', ...segments),
-  ];
+    path.join(__dirname, '..', '..', ...segments)
+  );
+
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
   }
@@ -263,7 +271,12 @@ function createWindow(): void {
 
 function registerIpcHandlers(): void {
   ipcMain.handle('app:get-state', () => getFullStatePayload());
-  ipcMain.handle('app:get-webview-preload', () => `file://${path.join(__dirname, 'webviewPreload.js')}`);
+  ipcMain.handle('app:get-webview-preload', () => {
+    const rawPath = path.join(__dirname, 'webviewPreload.js');
+    const unpackedPath = rawPath.replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
+    const finalPath = unpackedPath !== rawPath && fs.existsSync(unpackedPath) ? unpackedPath : rawPath;
+    return pathToFileURL(finalPath).href;
+  });
 
   ipcMain.handle('engine:analyze-now', async () => {
     return runAnalysis();

@@ -16,6 +16,7 @@ import { ChildProcessWithoutNullStreams, spawn } from 'child_process';
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
 import * as os from 'os';
+import * as path from 'path';
 import * as readline from 'readline';
 import { SmartEarlyStopTracker } from './smartEarlyStop';
 import {
@@ -257,8 +258,11 @@ export class PikafishEngine extends EventEmitter {
     }
 
     try {
+      const engineDir = path.dirname(this.config.enginePath);
       const proc = spawn(this.config.enginePath, [], {
+        cwd: engineDir,
         stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
       });
       this.proc = proc;
 
@@ -301,7 +305,11 @@ export class PikafishEngine extends EventEmitter {
       this.supportedUciOptionsList = Array.from(this.supportedOptions.values()).map((o) => o.name);
 
       if (this.nnueFileValid && this.config.nnuePath) {
-        this.sendCmd(`setoption name EvalFile value ${this.config.nnuePath}`);
+        const evalValue =
+          path.resolve(path.dirname(this.config.nnuePath)) === path.resolve(engineDir)
+            ? path.basename(this.config.nnuePath)
+            : this.config.nnuePath;
+        this.sendCmd(`setoption name EvalFile value ${evalValue}`);
       }
 
       const maxCpu = Math.max(1, os.cpus().length);

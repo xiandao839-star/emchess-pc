@@ -24,6 +24,14 @@ Phiên bản PC (Electron + TypeScript) mang **trọn bộ 1:1 logic lối đán
 
 ## 3. Cài đặt & Chạy trên PC (Windows / Linux / macOS)
 
+### Cách 1: Click 1 cái là chạy ngay (Khuyên dùng trên Windows — không cần cài Node.js)
+1. Tải duy nhất file **`EM-Chess-PC.exe`** tại trang [GitHub Releases](https://github.com/xiandao839-star/emchess-pc/releases/tag/latest) (link trực tiếp: `https://github.com/xiandao839-star/emchess-pc/releases/download/latest/EM-Chess-PC.exe`).
+2. Click đúp vào **`EM-Chess-PC.exe`** để chạy ngay — đã nhúng sẵn `pikafish.exe`, `pikafish.nnue` và `extreme_book.bin`.
+
+### Cách 2: Chạy từ mã nguồn trên Windows (1 click)
+Clone/tải repo rồi click đúp **`Run-EMChess.bat`** — script sẽ tự kiểm tra `npm install`, tải `pikafish.exe` + `pikafish.nnue` nếu chưa có, build và mở ứng dụng.
+
+### Cách 3: Chạy thủ công qua dòng lệnh (Windows / Linux / macOS)
 ```bash
 # 1. Cài đặt dependencies
 npm install
@@ -33,15 +41,10 @@ npm run setup:engine
 
 # 3. Chạy ứng dụng PC
 npm run dev
-```
 
-Hoặc đóng gói thành file `.exe` chạy ngay trên Windows:
-
-```bash
+# Hoặc tự đóng gói thành 1 file EM-Chess-PC.exe duy nhất trên Windows:
 npm run pack:win
 ```
-
-*(Repo đã tích hợp sẵn GitHub Actions workflow `.github/workflows/build-pc.yml` để tự chạy unit test và build artifact `EM-Chess-PC-Windows`.)*
 
 ## 4. Kiểm thử độ khớp logic với APK
 

@@ -28,12 +28,15 @@
   "build": {
     "appId": "com.emchess.pc",
     "productName": "EM Chess PC",
+    "asar": true,
+    "asarUnpack": [
+      "dist/main/webviewPreload.js"
+    ],
     "directories": {
       "output": "release"
     },
     "files": [
       "dist/**/*",
-      "assets/**/*",
       "package.json"
     ],
     "extraResources": [
@@ -43,12 +46,28 @@
         "filter": [
           "**/*"
         ]
+      },
+      {
+        "from": "assets",
+        "to": "assets",
+        "filter": [
+          "**/*"
+        ]
       }
     ],
     "win": {
       "target": [
-        "portable"
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        }
       ]
+    },
+    "portable": {
+      "artifactName": "EM-Chess-PC.exe",
+      "requestExecutionLevel": "asInvoker"
     },
     "linux": {
       "target": [
