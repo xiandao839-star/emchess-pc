@@ -100,12 +100,12 @@ describe('Stealth Pro Compliance & Cross-Check Audit', () => {
 });
 
 describe('Native WebSocket Move/Chat Direct Encoding & Auto Side/Reset Fixes', () => {
-  it('encodes Move 1 directly with live 4-byte binary roomId header (ZERO bait move needed)', () => {
+  it('encodes Move 1 directly with incrementing 4-byte binary seqId (ZERO bait move needed)', () => {
     const store = new MatchStore();
     const bridge = new SocketIoWebViewBridge(store);
 
-    // Incoming ROOM_SYNC binary packet carrying 4-byte room header [0x00, 0x01, 0xA2, 0xB3]
-    const roomSync = new Uint8Array([0, 7, ZIGA_CMD.CMD_ROOM_SYNC_1B, 0x00, 0x01, 0xa2, 0xb3, 0, 0]);
+    // Incoming ROOM_SYNC binary packet carrying 4-byte seqId [0x00, 0x00, 0x00, 0x0A]
+    const roomSync = new Uint8Array([0, 7, ZIGA_CMD.CMD_ROOM_SYNC_1B, 0x00, 0x00, 0x00, 0x0a, 0, 0]);
     bridge.handleWebViewFrame({
       direction: 'IN',
       url: 'wss://game',
@@ -117,7 +117,7 @@ describe('Native WebSocket Move/Chat Direct Encoding & Auto Side/Reset Fixes', (
 
     // No prior outgoing move template captured!
     expect(bridge.hasCapturedMoveTemplate()).toBe(false);
-    expect(bridge.getSessionContext().roomId).toBe(0x0001a2b3);
+    expect(bridge.getSessionContext().seqId).toBe(10);
 
     const directMove = bridge.buildMovePayload('h2e2');
     expect(directMove).not.toBeNull();
@@ -128,12 +128,98 @@ describe('Native WebSocket Move/Chat Direct Encoding & Auto Side/Reset Fixes', (
     expect(outBytes[0]).toBe(0);
     expect(outBytes[1]).toBe(9);
     expect(outBytes[2]).toBe(ZIGA_CMD.CMD_MOVE);
-    // Exact 4-byte room header preserved
-    expect(Array.from(outBytes.slice(3, 7))).toEqual([0x00, 0x01, 0xa2, 0xb3]);
+    // Incrementing 4-byte seqId (10 -> 11 = 0x0B)
+    expect(Array.from(outBytes.slice(3, 7))).toEqual([0x00, 0x00, 0x00, 0x0b]);
     expect(Array.from(outBytes.slice(7, 11))).toEqual([7, 2, 4, 2]);
   });
 
-  it('resets board & switches cleanly from Black (old game) to Red (new game) via seat matching or binary 0x2C', () => {
+  it('replays real Ziga sequence 0xC6 -> 0x2B -> 0x2C -> 0x1A -> 0x8A -> 0x1C -> 0x17 -> 0xFD without 0x8A kicking to lobby', () => {
+    const store = new MatchStore();
+    const bridge = new SocketIoWebViewBridge(store);
+    let matchStarts = 0;
+    let gameEnds = 0;
+    bridge.on('match-started', () => matchStarts++);
+    bridge.on('game-ended', () => gameEnds++);
+
+    const sendBin = (dir: 'IN' | 'OUT', bytes: number[], ts: number) =>
+      bridge.handleWebViewFrame({
+        direction: dir,
+        url: 'wss://game',
+        transport: 'websocket',
+        isBinary: true,
+        base64: Buffer.from(new Uint8Array(bytes)).toString('base64'),
+        timestamp: ts,
+      });
+
+    // Previous game left stale non-startpos FEN and Black side
+    store.dispatch({
+      type: 'BoardSync',
+      redBottom: false,
+      syncedFen: '4k4/5R3/9/9/9/9/9/9/9/3K1R3 b - - 0 40',
+      turn: 'b',
+      resetHistory: true,
+    });
+    store.dispatch({ type: 'GameEnded' });
+
+    // 1. 0xC6: Opponent joins room -> must NOT start match prematurely
+    sendBin('IN', [0, 7, 0xc6, 0, 0, 0, 1, 0, 0], 1000);
+    expect(matchStarts).toBe(0);
+    expect(store.getState().matchActive).toBe(false);
+
+    // 2. 0x2B (OUT Ready) + 0x2C (IN seat ready)
+    sendBin('OUT', [0, 6, 0x2b, 0, 0, 0, 2, 1], 1100);
+    sendBin('IN', [0, 7, 0x2c, 0, 0, 0, 3, 0, 0], 1150);
+    expect(matchStarts).toBe(0);
+
+    // 3. 0x1A (9 bytes) ending with 00 01 => RED (w), resets board cleanly to STARTPOS_FEN!
+    sendBin('IN', [0, 7, 0x1a, 0, 0, 0, 4, 0x00, 0x01], 1200);
+    expect(matchStarts).toBe(1);
+    expect(store.getState().currentFen).toBe(STARTPOS_FEN);
+    expect(store.getState().redBottom).toBe(true);
+    expect(store.getState().myColor).toBe('w');
+    expect(store.getState().phase).toBe('PLAYING_OUR_TURN');
+    expect(store.canBotSearchOrMove()).toBe(true);
+
+    // 4. 0x8A arrives 1ms right after 0x1A => MUST NOT end game or kick to lobby!
+    sendBin('IN', [0, 7, 0x8a, 0, 0, 0, 5, 0, 0], 1201);
+    expect(gameEnds).toBe(0);
+    expect(store.getState().matchActive).toBe(true);
+    expect(store.getState().phase).toBe('PLAYING_OUR_TURN');
+    expect(store.canBotSearchOrMove()).toBe(true);
+
+    // 5. Direct Move 1 (0x1C) + Chat (0x17) encoded with incrementing seqId (5 -> 6 -> 7)
+    const mvPacket = bridge.buildMovePayload('h2e2');
+    expect(mvPacket?.isBinary).toBe(true);
+    const mvBytes = Buffer.from(mvPacket!.base64!, 'base64');
+    expect(mvBytes[2]).toBe(0x1c);
+    expect(mvBytes[6]).toBe(6);
+
+    // Simulate our move OUT + opponent reply IN (0x1C)
+    sendBin('OUT', Array.from(mvBytes), 2500);
+    sendBin('IN', [0, 13, 0x1c, 0, 0, 0, 7, 7, 9, 6, 7, 0, 0, 2, 0x58], 4000);
+    expect(store.getState().moveHistory).toEqual(['h2e2', 'h9g7']);
+
+    const chatPacket = bridge.buildChatPayload('Chào bác nhé');
+    expect(chatPacket?.isBinary).toBe(true);
+    const chatBytes = Buffer.from(chatPacket!.base64!, 'base64');
+    expect(chatBytes[2]).toBe(0x17);
+    expect(chatBytes[6]).toBe(8);
+
+    // 6. Real game end via 0xFD
+    sendBin('IN', [0, 7, 0xfd, 0, 0, 0, 9, 0, 0], 5000);
+    expect(gameEnds).toBe(1);
+    expect(store.getState().matchActive).toBe(false);
+
+    // 7. Next game starts via 0x1A ending with 01 00 => BLACK (b), WAITING_OPPONENT
+    sendBin('IN', [0, 7, 0x1a, 0, 0, 0, 10, 0x01, 0x00], 6000);
+    expect(matchStarts).toBe(2);
+    expect(store.getState().currentFen).toBe(STARTPOS_FEN);
+    expect(store.getState().redBottom).toBe(false);
+    expect(store.getState().myColor).toBe('b');
+    expect(store.getState().phase).toBe('WAITING_OPPONENT');
+  });
+
+  it('resets board & switches cleanly from Black (old game) to Red (new game) via seat matching', () => {
     const store = new MatchStore();
     const bridge = new SocketIoWebViewBridge(store);
     bridge.setPageUserIdentity('u100', 'HeroVN');
@@ -170,7 +256,7 @@ describe('Native WebSocket Move/Chat Direct Encoding & Auto Side/Reset Fixes', (
     expect(store.canBotSearchOrMove()).toBe(true);
   });
 
-  it('captures binary CMD_MOVE=28 template preserving 4-byte room header', () => {
+  it('captures binary CMD_MOVE=28 template and encodes move cleanly', () => {
     const sample = new Uint8Array([0, 9, ZIGA_CMD.CMD_MOVE, 0x05, 0x11, 0x22, 0x33, 7, 2, 4, 2]);
     const tpl = captureBinaryMoveTemplate(sample);
     expect(tpl).not.toBeNull();
@@ -180,7 +266,6 @@ describe('Native WebSocket Move/Chat Direct Encoding & Auto Side/Reset Fixes', (
     expect(encoded!.isBinary).toBe(true);
 
     const outBytes = Buffer.from(encoded!.base64!, 'base64');
-    expect(Array.from(outBytes.slice(3, 7))).toEqual([0x05, 0x11, 0x22, 0x33]);
     const decoded = decodeBinaryZigaFrame('OUT', outBytes, true, false);
     expect(decoded?.kind).toBe('move');
     if (decoded?.kind === 'move') {

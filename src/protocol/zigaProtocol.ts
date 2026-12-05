@@ -13,12 +13,15 @@ export const ZIGA_CMD = {
   ZIGA_WS_PORT: 18090,
   CMD_CHAT_OUT_17: 23,
   CMD_CHAT_IN_18: 24,
+  CMD_MATCH_START_1A: 26,
   CMD_ROOM_SYNC_1B: 27,
   CMD_MOVE: 28,
   CMD_GAME_STATE_24: 36,
   CMD_STATE_PROBE_27: 39,
+  CMD_READY_OUT_2B: 43,
   CMD_GAME_STATE_2C: 44,
   CMD_ROOM_SYNC_33: 51,
+  CMD_MATCH_INIT_8A: 138,
   CMD_GAME_END_8A: 138,
   CMD_HEARTBEAT_A8: 168,
   CMD_MATCH_INFO_C6: 198,
@@ -32,6 +35,8 @@ export type SignalType =
   | 'SEAT_WAITING_READY'
   | 'SEAT_READY'
   | 'MATCH_STARTED'
+  | 'MATCH_INIT_SYNC'
+  | 'OPPONENT_JOINED'
   | 'ROOM_SYNC'
   | 'GAME_START_OR_STATE'
   | 'USER_INFO'
@@ -54,6 +59,7 @@ export interface ZigaSessionContext {
   roomId: string | number | null;
   tableId: string | number | null;
   sessionId: string | number | null;
+  seqId: number;
   binaryRoomHeader: Uint8Array | null;
   transportMode: 'binary' | 'socketio' | 'json';
   socketioPrefix: string;
@@ -66,6 +72,7 @@ export function createEmptySessionContext(): ZigaSessionContext {
     roomId: null,
     tableId: null,
     sessionId: null,
+    seqId: 0,
     binaryRoomHeader: null,
     transportMode: 'binary',
     socketioPrefix: '42',
@@ -85,6 +92,7 @@ export type ZigaEvent =
       uciMove: string;
       rawPayloadLen: number;
       remainSeconds: number;
+      seqId?: number;
       binaryHeader?: Uint8Array;
       roomId?: string | number;
     }
@@ -97,6 +105,7 @@ export type ZigaEvent =
       byte8: number;
       rawPayloadLen: number;
       rawHex: string;
+      seqId?: number;
       fen?: string;
       redBottom?: boolean;
       turn?: 'w' | 'b';
@@ -231,15 +240,12 @@ export function uciToZigaCoords(
 
 function extractBinaryHeader4(payload: Uint8Array, cmdOffset: number): Uint8Array | undefined {
   if (payload.length < cmdOffset + 5) return undefined;
-  const hdr = new Uint8Array(payload.slice(cmdOffset + 1, cmdOffset + 5));
-  const nonZero = hdr[0] !== 0 || hdr[1] !== 0 || hdr[2] !== 0 || hdr[3] !== 0;
-  return nonZero ? hdr : undefined;
+  return new Uint8Array(payload.slice(cmdOffset + 1, cmdOffset + 5));
 }
 
-function header4ToRoomId(hdr: Uint8Array | undefined): number | undefined {
+function header4ToSeqId(hdr: Uint8Array | undefined): number | undefined {
   if (!hdr || hdr.length < 4) return undefined;
-  const val = ((hdr[0] << 24) >>> 0) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3];
-  return val > 0 ? val : undefined;
+  return (((hdr[0] << 24) >>> 0) | (hdr[1] << 16) | (hdr[2] << 8) | hdr[3]) >>> 0;
 }
 
 /**
@@ -264,8 +270,8 @@ function tryExtractEmbeddedJson(payload: Uint8Array): Record<string, unknown> | 
 }
 
 /**
- * Decodes Ziga binary WebSocket frames, extracting 4-byte room/session headers
- * and any embedded metadata/JSON for immediate side & room resolution.
+ * Decodes Ziga binary WebSocket frames, extracting 4-byte incrementing seqId
+ * and accurate match-start (0x1A), init-sync (0x8A), opponent-joined (0xC6), and end (0xFD) opcodes.
  */
 export function decodeBinaryZigaFrame(
   direction: 'IN' | 'OUT',
@@ -275,7 +281,6 @@ export function decodeBinaryZigaFrame(
 ): ZigaEvent | null {
   if (payload.length === 0) return null;
 
-  // Some web servers wrap plain JSON or Socket.IO text inside binary WebSocket frames
   if (payload[0] === 0x7b || (payload[0] === 0x34 && payload[1] === 0x32)) {
     const asText = Buffer.from(payload).toString('utf8');
     const textEvent = decodeSocketIoTextFrame(direction, asText, redBottom, rotated180);
@@ -286,9 +291,8 @@ export function decodeBinaryZigaFrame(
     payload.length >= 3 && ((payload[0] << 8) | payload[1]) === payload.length - 2 ? 2 : 0;
   const cmd = payload[cmdOffset];
   const binaryHeader = extractBinaryHeader4(payload, cmdOffset);
-  const binRoomId = header4ToRoomId(binaryHeader);
+  const seqId = header4ToSeqId(binaryHeader);
 
-  // Check if binary packet carries an embedded JSON payload with seat/user/fen metadata
   const embeddedObj = payload.length >= 16 ? tryExtractEmbeddedJson(payload) : null;
   const embeddedMeta = embeddedObj ? extractMetaFromObject(embeddedObj) : null;
 
@@ -303,8 +307,9 @@ export function decodeBinaryZigaFrame(
         byte8: 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 32),
+        seqId,
         binaryHeader,
-        roomId: embeddedMeta?.roomId ?? binRoomId,
+        roomId: embeddedMeta?.roomId,
       };
 
     case ZIGA_CMD.CMD_CHAT_IN_18:
@@ -317,9 +322,38 @@ export function decodeBinaryZigaFrame(
         byte8: 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 32),
+        seqId,
         binaryHeader,
-        roomId: embeddedMeta?.roomId ?? binRoomId,
+        roomId: embeddedMeta?.roomId,
       };
+
+    case ZIGA_CMD.CMD_MATCH_START_1A: {
+      // Real Ziga 9-byte match start frame: [00 07 1A seq0 seq1 seq2 seq3 b7 b8]
+      // Last 2 bytes: 00 01 => RED (w), 01 00 => BLACK (b)
+      const bPrev = payload.length >= 2 ? payload[payload.length - 2] : 0;
+      const bLast = payload.length >= 1 ? payload[payload.length - 1] : 0;
+      let sideIsRed: boolean | undefined;
+      if (bPrev === 0x00 && bLast === 0x01) {
+        sideIsRed = true;
+      } else if (bPrev === 0x01 && bLast === 0x00) {
+        sideIsRed = false;
+      }
+      return {
+        kind: 'signal',
+        direction,
+        commandByte: cmd,
+        signalType: 'MATCH_STARTED',
+        byte7: bPrev,
+        byte8: bLast,
+        rawPayloadLen: payload.length,
+        rawHex: toHexCompact(payload, 32),
+        seqId,
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+        redBottom: sideIsRed ?? embeddedMeta?.redBottom,
+        isSpectator: false,
+      };
+    }
 
     case ZIGA_CMD.CMD_ROOM_SYNC_1B:
     case ZIGA_CMD.CMD_ROOM_SYNC_33:
@@ -332,13 +366,13 @@ export function decodeBinaryZigaFrame(
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 48),
+        seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
-        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_MOVE:
-      return decodeBinaryMove(direction, payload, cmdOffset, redBottom, rotated180, binaryHeader, binRoomId);
+      return decodeBinaryMove(direction, payload, cmdOffset, redBottom, rotated180, seqId, binaryHeader);
 
     case ZIGA_CMD.CMD_GAME_STATE_24:
       return {
@@ -350,9 +384,9 @@ export function decodeBinaryZigaFrame(
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 64),
+        seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
-        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_STATE_PROBE_27:
@@ -366,16 +400,30 @@ export function decodeBinaryZigaFrame(
         byte8: 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 64),
+        seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
-        roomId: embeddedMeta?.roomId ?? binRoomId,
+      };
+
+    case ZIGA_CMD.CMD_READY_OUT_2B:
+      return {
+        kind: 'signal',
+        direction,
+        commandByte: cmd,
+        signalType: 'SEAT_READY',
+        byte7: payload.length > 7 ? payload[7] : 0,
+        byte8: payload.length > 8 ? payload[8] : 0,
+        rawPayloadLen: payload.length,
+        rawHex: toHexCompact(payload, 32),
+        seqId,
+        binaryHeader,
       };
 
     case ZIGA_CMD.CMD_GAME_STATE_2C: {
       const byte7 = payload.length > 7 ? payload[7] : 0;
       const byte8 = payload.length > 8 ? payload[8] : 0;
       let signalType: SignalType;
-      if (byte8 === 0) signalType = 'MATCH_STARTED';
+      if (byte8 === 0) signalType = 'MATCH_READY';
       else if (byte8 === 1) signalType = 'SEAT_READY';
       else if (byte8 === 2) signalType = 'SEAT_WAITING_READY';
       else signalType = 'GAME_END';
@@ -389,13 +437,28 @@ export function decodeBinaryZigaFrame(
         byte8,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 32),
+        seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
-        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
     }
 
-    case ZIGA_CMD.CMD_GAME_END_8A:
+    case ZIGA_CMD.CMD_MATCH_INIT_8A:
+      // Sent 1ms right after 0x1A by server — NOT GAME_END!
+      return {
+        kind: 'signal',
+        direction,
+        commandByte: cmd,
+        signalType: 'MATCH_INIT_SYNC',
+        byte7: payload.length > 7 ? payload[7] : 0,
+        byte8: payload.length > 8 ? payload[8] : 0,
+        rawPayloadLen: payload.length,
+        rawHex: toHexCompact(payload, 32),
+        seqId,
+        binaryHeader,
+        ...(embeddedMeta ?? {}),
+      };
+
     case ZIGA_CMD.CMD_GAME_END_FD:
       return {
         kind: 'signal',
@@ -406,9 +469,9 @@ export function decodeBinaryZigaFrame(
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 32),
+        seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
-        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     case ZIGA_CMD.CMD_HEARTBEAT_A8:
@@ -424,18 +487,19 @@ export function decodeBinaryZigaFrame(
       };
 
     case ZIGA_CMD.CMD_MATCH_INFO_C6:
+      // Opponent joined room — does NOT start match or trigger early search/moves
       return {
         kind: 'signal',
         direction,
         commandByte: cmd,
-        signalType: 'NEW_MATCH',
+        signalType: 'OPPONENT_JOINED',
         byte7: payload.length > 7 ? payload[7] : 0,
         byte8: payload.length > 8 ? payload[8] : 0,
         rawPayloadLen: payload.length,
         rawHex: toHexCompact(payload, 48),
+        seqId,
         binaryHeader,
         ...(embeddedMeta ?? {}),
-        roomId: embeddedMeta?.roomId ?? binRoomId,
       };
 
     default:
@@ -449,9 +513,9 @@ export function decodeBinaryZigaFrame(
           byte8: 0,
           rawPayloadLen: payload.length,
           rawHex: toHexCompact(payload, 48),
+          seqId,
           binaryHeader,
           ...embeddedMeta,
-          roomId: embeddedMeta.roomId ?? binRoomId,
         };
       }
       return null;
@@ -464,8 +528,8 @@ function decodeBinaryMove(
   cmdOffset: number,
   redBottom: boolean,
   rotated180: boolean,
-  binaryHeader?: Uint8Array,
-  roomId?: number
+  seqId?: number,
+  binaryHeader?: Uint8Array
 ): ZigaEvent | null {
   if (payload.length !== 15 && payload.length !== 11 && payload.length !== 13 && payload.length !== 9) {
     return null;
@@ -502,8 +566,8 @@ function decodeBinaryMove(
     uciMove,
     rawPayloadLen: payload.length,
     remainSeconds,
+    seqId,
     binaryHeader,
-    roomId,
   };
 }
 
@@ -734,36 +798,23 @@ function findChatTextKey(obj: Record<string, unknown>): string | null {
   return null;
 }
 
-function writeRoomHeaderBytes(
+function writeNextSeqIdBytes(
   target: Uint8Array,
   offset: number,
   session?: ZigaSessionContext | null
 ): void {
   if (!session) return;
-  if (session.binaryRoomHeader && session.binaryRoomHeader.length === 4) {
-    target.set(session.binaryRoomHeader, offset);
-    return;
-  }
-  const numericId =
-    typeof session.roomId === 'number'
-      ? session.roomId
-      : typeof session.tableId === 'number'
-      ? session.tableId
-      : typeof session.roomId === 'string' && /^\d+$/.test(session.roomId)
-      ? Number(session.roomId)
-      : null;
-  if (numericId !== null && numericId > 0) {
-    target[offset] = (numericId >>> 24) & 0xff;
-    target[offset + 1] = (numericId >>> 16) & 0xff;
-    target[offset + 2] = (numericId >>> 8) & 0xff;
-    target[offset + 3] = numericId & 0xff;
-  }
+  const nextSeq = (session.seqId + 1) >>> 0;
+  session.seqId = nextSeq;
+  target[offset] = (nextSeq >>> 24) & 0xff;
+  target[offset + 1] = (nextSeq >>> 16) & 0xff;
+  target[offset + 2] = (nextSeq >>> 8) & 0xff;
+  target[offset + 3] = nextSeq & 0xff;
 }
 
 /**
  * Directly encodes a UCI move into a live Ziga outgoing WebSocket packet — works on Move 1
- * with ZERO "bait move" by automatically embedding roomId / tableId / 4-byte binary room header
- * learned from incoming room/start packets!
+ * with ZERO "bait move" using the incrementing 4-byte seqId in bytes [cmdOffset+1..cmdOffset+4].
  */
 export function encodeOutgoingMovePacket(
   uciMove: string,
@@ -777,13 +828,13 @@ export function encodeOutgoingMovePacket(
   if (!coords) return null;
   const [fc, fr, tc, tr] = coords;
 
-  // 1. Use captured outgoing template if available (while keeping room header fresh!)
+  // 1. Use captured outgoing template if available (incrementing 4-byte seqId cleanly)
   if (template) {
     if (template.kind === 'binary') {
       const bytes = new Uint8Array(template.templateBytes);
       const cmdOffset = template.cmdOffset;
-      if (session?.binaryRoomHeader && session.binaryRoomHeader.length === 4) {
-        bytes.set(session.binaryRoomHeader, cmdOffset + 1);
+      if (session) {
+        writeNextSeqIdBytes(bytes, cmdOffset + 1, session);
       }
       bytes[cmdOffset + 5] = fc & 0xff;
       bytes[cmdOffset + 6] = fr & 0xff;
@@ -831,7 +882,7 @@ export function encodeOutgoingMovePacket(
     };
   }
 
-  // 2. Direct built-in encoder (NO bait move needed!) based on live session transport & roomId
+  // 2. Direct built-in encoder (NO bait move needed!)
   const mode = session?.transportMode ?? 'binary';
 
   if (mode === 'socketio' || mode === 'json') {
@@ -862,12 +913,12 @@ export function encodeOutgoingMovePacket(
   }
 
   // Direct Ziga 11-byte binary CMD_MOVE=28 wire format:
-  // [lenHi=0, lenLo=9, CMD_MOVE=28, roomHdr0..3, fromCol, fromRow, toCol, toRow]
+  // [lenHi=0, lenLo=9, CMD_MOVE=28, seq0..3, fromCol, fromRow, toCol, toRow]
   const bytes = new Uint8Array(11);
   bytes[0] = 0;
   bytes[1] = 9;
   bytes[2] = ZIGA_CMD.CMD_MOVE;
-  writeRoomHeaderBytes(bytes, 3, session);
+  writeNextSeqIdBytes(bytes, 3, session);
   bytes[7] = fc & 0xff;
   bytes[8] = fr & 0xff;
   bytes[9] = tc & 0xff;
@@ -880,7 +931,7 @@ export function encodeOutgoingMovePacket(
 
 /**
  * Encodes a Vietnamese chat string into a live WebSocket payload matching the captured
- * outgoing chat template or direct Ziga binary/text wire format with live roomId/header.
+ * outgoing chat template or direct Ziga binary/text wire format with incrementing seqId.
  */
 export function encodeOutgoingChatPacket(
   messageText: string,
@@ -915,12 +966,12 @@ export function encodeOutgoingChatPacket(
     let prefix: Uint8Array;
     if (template && template.kind === 'binary') {
       prefix = new Uint8Array(template.prefixBytes);
-      if (prefix.length >= 5 && session?.binaryRoomHeader) {
-        prefix.set(session.binaryRoomHeader, 1);
+      if (prefix.length >= 5 && session) {
+        writeNextSeqIdBytes(prefix, 1, session);
       }
     } else {
       prefix = new Uint8Array([ZIGA_CMD.CMD_CHAT_OUT_17, 0, 0, 0, 0]);
-      writeRoomHeaderBytes(prefix, 1, session);
+      writeNextSeqIdBytes(prefix, 1, session);
     }
 
     const suffix = template && template.kind === 'binary' ? template.suffixBytes : new Uint8Array(0);

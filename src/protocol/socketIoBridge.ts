@@ -253,6 +253,9 @@ export class SocketIoWebViewBridge extends EventEmitter {
   }
 
   private updateSessionFromEvent(event: ZigaEvent): void {
+    if (event.seqId !== undefined && event.seqId > this.session.seqId) {
+      this.session.seqId = event.seqId;
+    }
     if (event.kind === 'move') {
       if (event.binaryHeader) this.session.binaryRoomHeader = event.binaryHeader;
       if (event.roomId !== undefined) this.session.roomId = event.roomId;
@@ -318,16 +321,6 @@ export class SocketIoWebViewBridge extends EventEmitter {
       }
     }
 
-    // 3. Ziga binary CMD_GAME_STATE_2C byte7 fallback when explicit seat metadata is absent
-    if (
-      redBottom === undefined &&
-      sig.commandByte === 44 &&
-      sig.signalType === 'MATCH_STARTED' &&
-      (sig.byte7 === 0 || sig.byte7 === 1)
-    ) {
-      redBottom = sig.byte7 === 0;
-    }
-
     return { redBottom, isSpectator };
   }
 
@@ -335,7 +328,10 @@ export class SocketIoWebViewBridge extends EventEmitter {
     const state = this.store.getState();
 
     if (event.kind === 'signal') {
-      if (event.signalType === 'HEARTBEAT') return;
+      if (event.signalType === 'HEARTBEAT' || event.signalType === 'MATCH_INIT_SYNC') {
+        // 0xA8 heartbeat & 0x8A post-start sync must NEVER disrupt active match state
+        return;
+      }
 
       const resolved = this.resolveAutoSideFromSignal(event);
 
@@ -349,10 +345,22 @@ export class SocketIoWebViewBridge extends EventEmitter {
           }
           break;
 
+        case 'OPPONENT_JOINED':
+          // 0xC6: Opponent entered the table — do NOT start match or trigger early move search
+          if (resolved.isSpectator !== undefined) {
+            this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
+          }
+          break;
+
+        case 'MATCH_READY':
+          // 0x2C byte8=0: Both seats ready; actual match start + side arrives on 0x1A
+          this.store.dispatch({ type: 'SeatWaitingReady', waiting: false });
+          break;
+
         case 'MATCH_STARTED':
         case 'NEW_MATCH': {
           this.clearOpponentTurnTimer();
-          // Always cleanly reset board to startpos (or synced FEN) on new match
+          // Always cleanly reset board to startpos (or synced FEN) and lock exact side from 0x1A
           this.store.dispatch({
             type: 'MatchStarted',
             incrementMatchCount: true,
@@ -396,16 +404,11 @@ export class SocketIoWebViewBridge extends EventEmitter {
               this.clearOpponentTurnTimer();
             }
             this.emit('board-updated', { state: updated, lastOppMove: null, wasCapture: false });
-          } else if (!state.matchActive) {
-            // Binary CMD_GAME_STATE_24 starting a fresh game without ASCII FEN -> reset board cleanly!
+          } else if (state.matchActive && state.moveHistory.length >= 1) {
+            // Binary 0x24 received after moves have been played -> game ended
             this.clearOpponentTurnTimer();
-            this.store.dispatch({
-              type: 'MatchStarted',
-              incrementMatchCount: true,
-              redBottom: resolved.redBottom,
-              isSpectator: resolved.isSpectator ?? false,
-            });
-            this.emit('match-started', this.store.getState());
+            this.store.dispatch({ type: 'GameEnded' });
+            this.emit('game-ended', { state: this.store.getState(), result: event.gameResult });
           } else {
             if (resolved.isSpectator !== undefined) {
               this.store.dispatch({ type: 'SpectatorModeChanged', isSpectator: resolved.isSpectator });
@@ -441,6 +444,10 @@ export class SocketIoWebViewBridge extends EventEmitter {
 
         case 'SEAT_WAITING_READY':
           this.clearOpponentTurnTimer();
+          if (state.matchActive && state.moveHistory.length >= 1) {
+            this.store.dispatch({ type: 'GameEnded' });
+            this.emit('game-ended', { state: this.store.getState(), result: event.gameResult });
+          }
           this.store.dispatch({ type: 'SeatWaitingReady', waiting: true });
           break;
 
