@@ -1,6 +1,7 @@
 {
   "name": "emchess-pc",
   "version": "3.9.0",
+  "author": "EM Chess PC",
   "description": "EM Chess PC — Desktop Xiangqi Assistant porting 1:1 playing strategy from EM-Chess v3.9 with WebView Socket.IO bridge (no VPN)",
   "main": "dist/main/main.js",
   "scripts": {
@@ -11,8 +12,8 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "setup:engine": "node scripts/download-pikafish.mjs",
-    "pack:win": "npm run build && electron-builder --win portable",
-    "pack:linux": "npm run build && electron-builder --linux AppImage"
+    "pack:win": "npm run build && electron-builder --win portable --publish never",
+    "pack:linux": "npm run build && electron-builder --linux AppImage --publish never"
   },
   "dependencies": {
     "socket.io": "^4.8.1",
@@ -67,7 +68,7 @@
     },
     "portable": {
       "artifactName": "EM-Chess-PC.exe",
-      "requestExecutionLevel": "asInvoker"
+      "requestExecutionLevel": "user"
     },
     "linux": {
       "target": [
