@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EM Chess PC v3.9 — WebView Socket.IO + Pikafish Strategy</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-badge">EM</span>
+        <div>
+          <div class="brand-title">EM Chess PC <span class="ver">v3.9</span></div>
+          <div class="brand-sub">1:1 APK Strategy • WebView Socket.IO (No VPN)</div>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <span id="pill-engine" class="pill pill-warn">Engine: Chưa nạp</span>
+        <span id="pill-nnue" class="pill pill-muted">NNUE: --</span>
+        <span id="pill-book" class="pill pill-muted">Book: --</span>
+        <span id="pill-socket" class="pill pill-muted">Socket.IO: Chờ kết nối</span>
+      </div>
+    </header>
+
+    <!-- Main Split Layout -->
+    <main class="workspace">
+      <!-- Left: Embedded WebView with Socket.IO Hook -->
+      <section class="webview-pane">
+        <div class="webview-toolbar">
+          <button id="btn-wv-back" class="icon-btn" title="Quay lại">◀</button>
+          <button id="btn-wv-reload" class="icon-btn" title="Tải lại">↻</button>
+          <input id="input-wv-url" type="text" value="https://co.ziga.vn" placeholder="Nhập URL bàn cờ web (ví dụ https://co.ziga.vn)..." />
+          <button id="btn-wv-go" class="btn btn-primary">Mở WebView</button>
+          <button id="btn-wv-devtools" class="icon-btn" title="Mở DevTools WebView">⚙</button>
+        </div>
+
+        <div class="socketio-bar">
+          <span class="bar-label">Socket.IO ngoài (tùy chọn):</span>
+          <input id="input-sio-url" type="text" placeholder="ws://localhost:18090 hoặc http://..." />
+          <button id="btn-sio-connect" class="btn btn-sm">Kết nối</button>
+          <span id="hub-info" class="hub-badge">Hub: 127.0.0.1:18091</span>
+        </div>
+
+        <div id="webview-host" class="webview-host">
+          <!-- Electron <webview> mounted dynamically once preload path is resolved -->
+        </div>
+      </section>
+
+      <!-- Right: Xiangqi Board + Engine Strategy HUD -->
+      <aside class="assistant-pane">
+        <div class="hud-card">
+          <div class="hud-row">
+            <div>
+              <div class="hud-label">Nước tốt nhất</div>
+              <div class="hud-best">
+                <span id="hud-best-move">--</span>
+                <span id="hud-source-tag" class="source-badge">IDLE</span>
+              </div>
+            </div>
+            <div class="hud-metrics">
+              <div><span class="m-label">Điểm:</span> <strong id="hud-eval">--</strong></div>
+              <div><span class="m-label">Độ sâu:</span> <strong id="hud-depth">0</strong></div>
+              <div><span class="m-label">Thời gian:</span> <strong id="hud-time">0ms</strong></div>
+              <div><span class="m-label">NPS:</span> <strong id="hud-nps">0</strong></div>
+            </div>
+          </div>
+          <div class="hud-pv">PV: <span id="hud-pv-line">--</span></div>
+        </div>
+
+        <!-- Interactive 9x10 Xiangqi Board -->
+        <div class="board-card">
+          <div id="xiangqi-board" class="xiangqi-board"></div>
+          <div class="board-actions">
+            <button id="btn-analyze" class="btn btn-primary">Phân tích ngay</button>
+            <button id="btn-new-game" class="btn">Ván mới</button>
+            <button id="btn-flip-side" class="btn">Đang cầm: Đỏ</button>
+          </div>
+        </div>
+
+        <!-- Strategy Controls (1:1 APK Settings) -->
+        <div class="controls-card">
+          <div class="control-grid">
+            <label>
+              Chế độ tính
+              <select id="sel-mode">
+                <option value="auto">Auto (Thích ứng)</option>
+                <option value="fast">Nhanh (150ms / 70k)</option>
+                <option value="balanced" selected>Cân bằng (400ms / 170k)</option>
+                <option value="strong">Mạnh (850ms / 320k)</option>
+                <option value="pc_deep">PC Sâu (2000ms / Max)</option>
+              </select>
+            </label>
+            <label>
+              Threads
+              <input id="num-threads" type="number" min="1" max="32" value="2" />
+            </label>
+            <label>
+              Hash (MB)
+              <select id="sel-hash">
+                <option value="64">64 MB</option>
+                <option value="128" selected>128 MB</option>
+                <option value="256">256 MB</option>
+                <option value="512">512 MB</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="toggle-grid">
+            <label class="toggle"><input id="chk-attack" type="checkbox" checked /> Lối đánh Công sát (Anti-Trade)</label>
+            <label class="toggle"><input id="chk-book" type="checkbox" checked /> Khai cuộc Book (.bin)</label>
+            <label class="toggle"><input id="chk-cloud" type="checkbox" checked /> Cloud Book (ChessDB)</label>
+            <label class="toggle"><input id="chk-ponder" type="checkbox" checked /> Multi-Branch EcoPonder</label>
+            <label class="toggle"><input id="chk-auto" type="checkbox" checked /> Tự tính khi tới lượt</label>
+          </div>
+
+          <div class="file-buttons">
+            <button id="btn-pick-engine" class="btn btn-sm">Chọn Pikafish</button>
+            <button id="btn-pick-nnue" class="btn btn-sm">Chọn NNUE</button>
+            <button id="btn-pick-book" class="btn btn-sm">Đổi Book (.bin)</button>
+          </div>
+        </div>
+
+        <!-- Live Logs -->
+        <div class="log-card">
+          <div class="log-header">
+            <span>Nhật ký Engine &amp; Socket.IO</span>
+            <button id="btn-clear-log" class="btn btn-xs">Xóa</button>
+          </div>
+          <pre id="log-output" class="log-output"></pre>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <script src="./renderer.js"></script>
+</body>
+</html>

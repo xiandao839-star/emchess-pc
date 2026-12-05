@@ -1,0 +1,59 @@
+{
+  "name": "emchess-pc",
+  "version": "3.9.0",
+  "description": "EM Chess PC — Desktop Xiangqi Assistant porting 1:1 playing strategy from EM-Chess v3.9 with WebView Socket.IO bridge (no VPN)",
+  "main": "dist/main/main.js",
+  "scripts": {
+    "build": "tsc && npm run copy-assets",
+    "copy-assets": "node -e \"const fs=require('fs'); fs.mkdirSync('dist/renderer',{recursive:true}); fs.copyFileSync('src/renderer/index.html','dist/renderer/index.html'); fs.copyFileSync('src/renderer/styles.css','dist/renderer/styles.css');\"",
+    "dev": "npm run build && electron .",
+    "start": "electron .",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "setup:engine": "node scripts/download-pikafish.mjs",
+    "pack:win": "npm run build && electron-builder --win portable",
+    "pack:linux": "npm run build && electron-builder --linux AppImage"
+  },
+  "dependencies": {
+    "socket.io": "^4.8.1",
+    "socket.io-client": "^4.8.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.9"
+  },
+  "build": {
+    "appId": "com.emchess.pc",
+    "productName": "EM Chess PC",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "engine",
+        "to": "engine",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        "portable"
+      ]
+    },
+    "linux": {
+      "target": [
+        "AppImage"
+      ]
+    }
+  }
+}

@@ -1,0 +1,39 @@
+name: Build EM Chess PC
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - name: Download Pikafish PC binary & NNUE
+        run: npm run setup:engine
+      - name: Pack portable Windows EXE
+        run: npm run pack:win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: EM-Chess-PC-Windows
+          path: release/*.exe
